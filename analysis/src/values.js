@@ -46,7 +46,7 @@ export function normTemplate(parts) {
 }
 
 export function templateKey(t) {
-  return t.map((p) => (p.k === 'lit' ? 'L' + p.s : `H${p.cls}:${p.name}:${p.fn ?? ''}:${p.idx ?? ''}`)).join('\u0001');
+  return t.map((p) => (p.k === 'lit' ? 'L' + p.s : `H${p.cls}:${p.name}:${p.fn ?? ''}:${p.idx ?? ''}:${p.key ?? ''}`)).join('\u0001');
 }
 
 // Text form: holes as {name}; nameless holes as {param}.
@@ -59,6 +59,9 @@ export function templateHoles(t) {
   return t.filter((p) => p.k === 'hole');
 }
 
+// a number or an id: the content of a path segment, not part of an endpoint's name
+export const isDataText = (s) => /^\d+$/.test(s) || /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(s);
+
 // ---- abstract values ----------------------------------------------------
 
 export class AV {
@@ -66,6 +69,8 @@ export class AV {
     this.t = []; // templates
     this.refs = []; // non-string references
     this.widened = false;
+    this.undef = false; // may be undefined
+    this.passed = null; // comes from a call's own argument, and from nothing else
     this._keys = new Set();
     this._refIds = new Set();
   }
@@ -81,6 +86,11 @@ export class AV {
   }
   static str(s) {
     return AV.ofTemplate([lit(s)]);
+  }
+  static undefined() {
+    const v = new AV();
+    v.undef = true;
+    return v;
   }
   static unknown(name = '', cls = 'unknown') {
     return AV.ofTemplate([hole(cls, name)]);
@@ -103,13 +113,34 @@ export class AV {
   }
   merge(other) {
     if (!other) return this;
+    if (other.undef || !other.isEmpty) this.passed = other.passed === true && this.passed !== false;
     for (const t of other.t) this.addTemplate(t);
     for (const r of other.refs) this.addRef(r);
     if (other.widened) this.widened = true;
+    if (other.undef) this.undef = true;
     return this;
   }
   get isEmpty() {
     return this.t.length === 0 && this.refs.length === 0;
+  }
+  asPassed() {
+    const v = new AV().merge(this);
+    v.passed = true;
+    return v;
+  }
+  get isAbsent() {
+    return this.undef && this.isEmpty;
+  }
+  // certainly neither undefined nor null: objects, and strings with some known text or known to be empty
+  get isPresent() {
+    return !this.undef && !this.isEmpty && this.t.every((t) => !t.length || t.some((p) => p.k === 'lit'));
+  }
+  // true or false as a condition; null when the values do not tell
+  get truth() {
+    if (this.isAbsent) return false;
+    if (!this.isPresent) return null;
+    const falsy = this.t.map((t) => !t.length || (t.length === 1 && /^(false|0)$/.test(t[0].s)));
+    return !falsy.includes(true) ? true : falsy.includes(false) || this.refs.length ? null : false;
   }
   // concatenation (JS `+` on strings): every template of a followed by every template of b
   static concat(a, b) {
@@ -132,13 +163,12 @@ export function union(...vs) {
   return out;
 }
 
-// Replace param holes of function `fn` by the argument values (cartesian, capped).
-export function substitute(template, fnKey, argsByIdx) {
+// Replace the param holes of function `fnKey` by the values argument(hole) gives (cartesian, capped).
+export function substitute(template, fnKey, argument) {
   let results = [[]];
   for (const p of template) {
-    if (p.k === 'hole' && p.cls === 'param' && p.fn === fnKey && argsByIdx.has(p.idx)) {
-      const arg = argsByIdx.get(p.idx);
-      const alts = arg.t.length ? arg.t : [[hole('unknown', p.name)]];
+    if (p.k === 'hole' && p.cls === 'param' && p.fn === fnKey && p.idx >= 0) {
+      const alts = argument(p, !results[0].some((r) => r.k === 'lit')).t; // is it at the start of the URL?
       const next = [];
       for (const r of results) for (const a of alts) next.push([...r, ...a]);
       results = next.slice(0, K * K);

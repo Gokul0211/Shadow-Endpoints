@@ -66,7 +66,7 @@ def to_openapi(report, min_score=0):
             'responses': {'default': {'description': 'not observed'}},
             'x-confidence': e.get('confidence_score'),
             'x-evidence-kinds': (e.get('origin') or {}).get('evidence_kinds', []),
-            'x-method-inferred': bool(e.get('method_inferred')),
+            'x-method-inferred': bool(e.get('method_inferred')) or not e.get('method'),
         }
         if len(servers) > 1 or base != servers[0]:
             op['servers'] = [{'url': base}]
@@ -110,7 +110,9 @@ def to_postman(report, min_score=0):
             continue
         base, path = _split(e['endpoint'])
         raw = e['endpoint'].replace('{', ':').replace('}', '')
-        item = {'name': f'{method} {path}',
+        # the format needs a verb; say so when the client code did not show one
+        guessed = bool(e.get('method_inferred')) or not e.get('method')
+        item = {'name': f'{method} {path}' + (' (method inferred)' if guessed else ''),
                 'request': {'method': method, 'header': [],
                             'url': {'raw': raw, 'host': [urllib.parse.urlsplit(base).netloc],
                                     'path': [s for s in path.split('/') if s]}}}

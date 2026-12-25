@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
 
-from shadow_scanner.config import LOW_VALUE_JS, logger
+from shadow_scanner.config import cut_long_runs, is_low_value_js, logger
 from shadow_scanner.protocols.graphql import GraphQLIntrospector
 from shadow_scanner.protocols.websockets import WebSocketDiscovery
 from shadow_scanner.static.webpack_static import StaticWebpackModuleAnalyzer
@@ -28,7 +28,7 @@ class ScanStepsMixin:
         # files in the same order on every run (determinism, S14).
         urls_to_fetch = sorted({
             url for url in js_urls
-            if not any(x in url.lower() for x in LOW_VALUE_JS)
+            if not is_low_value_js(url)
         })
 
         def _fetch(url):
@@ -71,7 +71,8 @@ class ScanStepsMixin:
         for url in urls_to_fetch:
             if url not in fetched:
                 continue
-            code = fetched[url]
+            self.code_corpus.setdefault(url, fetched[url])       # the value-flow analysis parses the original
+            code = cut_long_runs(fetched[url])
             self.resolver.extract_all_variables(code, url.split('/')[-1])
             self.analyzed_js_files.add(url)
             js_contents[url] = code
@@ -373,10 +374,10 @@ class ScanStepsMixin:
                     if len(_dyn_code) < 80:
                         continue
                     # Variable extraction (for cross-file DI chain)
-                    self.resolver.extract_all_variables(_dyn_code, _dyn_url.split('/')[-1])
+                    self.resolver.extract_all_variables(cut_long_runs(_dyn_code), _dyn_url.split('/')[-1])
                     # Full endpoint extraction
                     self.analyze_code(_dyn_code, _dyn_url)
-                    js_contents[_dyn_url] = _dyn_code
+                    js_contents[_dyn_url] = cut_long_runs(_dyn_code)
                     self.analyzed_js_files.add(_dyn_url)
                     print(f"    ✓ {_dyn_url.split('/')[-1]} ({len(_dyn_code):,} bytes)")
                 except Exception as _exc:

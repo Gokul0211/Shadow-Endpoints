@@ -23,7 +23,8 @@ class ScopeRules(unittest.TestCase):
     def test_first_party(self):
         sc = Scope(TARGET, ['api.partner.io'])
         self.assertTrue(sc.first_party('https://app.example.com:8443/x'))
-        self.assertTrue(sc.first_party('https://api.example.com/x'))
+        self.assertFalse(sc.first_party('https://api.example.com/x'))
+        self.assertFalse(sc.credentials_ok('https://app.example.com:8443/x'))
         self.assertTrue(sc.first_party('https://eu.api.partner.io/x'))
         self.assertFalse(sc.first_party('https://cdn.jsdelivr.net/x.js'))
         self.assertFalse(sc.first_party('https://example.com.evil.net/x'))
@@ -31,7 +32,8 @@ class ScopeRules(unittest.TestCase):
     def test_login_host_is_added(self):
         sc = Scope(TARGET)
         sc.add('https://sso.other.org/login')
-        self.assertTrue(sc.credentials_ok('https://sso.other.org/token'))
+        self.assertTrue(sc.first_party('https://sso.other.org/token'))
+        self.assertFalse(sc.credentials_ok('https://sso.other.org/token'))
 
     def test_strict_only_blocks_http_schemes(self):
         sc = Scope(TARGET, strict=True)
@@ -56,7 +58,7 @@ class ClientIsolation(unittest.TestCase):
 
     def test_third_party_gets_no_credentials(self):
         c = self._client()
-        with mock.patch('shadow_scanner.core.http_client.requests.request', return_value=_Resp()) as m:
+        with mock.patch.object(requests.Session, 'request', return_value=_Resp()) as m:
             c.get('https://cdn.jsdelivr.net/lib.js', headers={'X-Api-Key': 'k'})
         _, kw = m.call_args
         sent = {k.lower() for k in kw['headers']}
@@ -68,14 +70,14 @@ class ClientIsolation(unittest.TestCase):
     def test_first_party_uses_session(self):
         c = self._client()
         with mock.patch.object(requests.Session, 'get', return_value=_Resp()) as m, \
-                mock.patch('shadow_scanner.core.http_client.requests.request') as other:
+                mock.patch.object(requests.Session, 'request') as other:
             c.get(TARGET + '/api/x')
         m.assert_called_once()
         other.assert_not_called()
 
     def test_strict_refuses_and_does_not_charge_budget(self):
         c = self._client(strict=True)
-        with mock.patch('shadow_scanner.core.http_client.requests.request') as m:
+        with mock.patch.object(requests.Session, 'request') as m:
             with self.assertRaises(OutOfScope):
                 c.get('https://tracker.example.net/p')
         m.assert_not_called()

@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import time
+from shadow_scanner.core.http_client import mask_url
 
 SECRET_OPTIONS = frozenset({'password', 'bearer', 'cookies', 'mfa_secret'})
 _SECRET_NAME = re.compile(r'pass|secret|token|bearer|cookie|key|auth', re.I)
@@ -47,6 +48,10 @@ def redact_args(args):
             continue
         if is_secret_option(name) and value not in (None, False, ''):
             out[name] = REDACTED
+        elif isinstance(value, str) and '://' in value:
+            out[name] = mask_url(value)
+        elif isinstance(value, list):
+            out[name] = [mask_url(v) if isinstance(v, str) and '://' in v else v for v in value]
         else:
             out[name] = value
     return out
@@ -67,7 +72,20 @@ def scanner_version_info():
     if sha:
         status = _git(repo, 'status', '--porcelain')
         dirty = bool(status)
-    return {'git_sha': sha, 'git_dirty': dirty}
+    return {'git_sha': sha, 'git_dirty': dirty, 'source_sha256': _source_digest(repo)}
+
+
+def _source_digest(repo):
+    """Hash of the scanner and sidecar sources: identifies a run made from uncommitted code."""
+    h = hashlib.sha256()
+    for top in ('shadow_scanner', os.path.join('analysis', 'src')):
+        for folder, dirs, names in os.walk(os.path.join(repo, top)):
+            dirs.sort()
+            for name in sorted(n for n in names if n.endswith(('.py', '.js'))):
+                full = os.path.join(folder, name)
+                with open(full, 'rb') as f:
+                    h.update(os.path.relpath(full, repo).replace(os.sep, '/').encode() + b'\0' + f.read().replace(b'\r\n', b'\n'))
+    return h.hexdigest()
 
 
 def _pkg_version(name):
@@ -95,6 +113,10 @@ def config_hash(config_module):
         'blocked_patterns': sorted(config_module._BLOCKED_PATTERNS),
         'ignored_domains': sorted(config_module.IGNORED_DOMAINS),
         'probing': config_module.PROBING_ENABLED,
+        'include_inferred': config_module.INCLUDE_INFERRED,
+        'disabled_phases': sorted(config_module.DISABLED_PHASES),
+        'disabled_extractors': sorted(config_module.DISABLED_EXTRACTORS),
+        'only_extractors': sorted(config_module.ONLY_EXTRACTORS) if config_module.ONLY_EXTRACTORS is not None else None,
         'prior': B.PRIOR,
         'tiers': [B.TIER_VERIFIED, B.TIER_BACKEND, B.TIER_LOW_CONF],
         'lr': sorted(B.LR.items()),

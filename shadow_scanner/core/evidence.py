@@ -4,7 +4,8 @@ What kind of evidence an extraction type is - the single source of truth.
 Every sighting of an endpoint is one piece of evidence, and its *kind* says
 how we know about it:
 
-  runtime  the browser was seen sending the request (network interception)
+  runtime  the browser emitted a matching request or response event
+  attempt  a client hook ran without independent network evidence
   spec     the server declares it (OpenAPI document, Actuator route dump,
            WSDL, Next.js server manifest, GraphQL introspection)
   probe    a well-known path was requested and answered; nothing referenced it
@@ -18,7 +19,11 @@ looked up exactly; nothing is inferred from substrings like "DYNAMIC".
 RUNTIME_TYPES = frozenset({
     'DYNAMIC_XHR_INTERCEPT',     # Playwright request event (xhr / fetch)
     'DYNAMIC_API_CALL',          # Playwright response event (JSON)
-    'WEBSOCKET_DYNAMIC',         # Playwright websocket event
+})
+
+# Recorded by page hooks, possibly before a request was ever sent.
+ATTEMPT_TYPES = frozenset({
+    'WEBSOCKET_DYNAMIC',
     'RUNTIME_FETCH', 'RUNTIME_XHR', 'RUNTIME_AXIOS', 'RUNTIME_GRAPHQL',
     'RUNTIME_SSE', 'RUNTIME_BEACON', 'RUNTIME_UNKNOWN',
 })
@@ -47,14 +52,16 @@ INFERRED_TYPES = frozenset({
     'NEXTJS_FILE_ROUTE',          # pages/api/<file>.ts -> /api/<file>
 })
 
-KINDS = ('runtime', 'spec', 'probe', 'storage', 'inferred', 'static')
+KINDS = ('runtime', 'attempt', 'spec', 'probe', 'storage', 'inferred', 'static')
 
 
 def evidence_kind(extraction_type):
     """Kind of evidence for an extraction type (exact match; default 'static')."""
     t = (extraction_type or '').upper()
-    if t in RUNTIME_TYPES or t.startswith('RUNTIME_'):
+    if t in RUNTIME_TYPES:
         return 'runtime'
+    if t in ATTEMPT_TYPES:
+        return 'attempt'
     if t in SPEC_TYPES:
         return 'spec'
     if t in PROBE_TYPES:

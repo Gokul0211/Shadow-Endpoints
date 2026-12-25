@@ -1,5 +1,6 @@
 // What a request carries, read off the sink call: parameter names (query / body keys) and whether an
 // authorisation header is set. Names only: values are never evaluated into the report.
+import { traverseFast } from '@babel/types';
 
 const AUTH_KEY = /^(authorization|x-api-key|x-auth-token|x-access-token|proxy-authorization)$/i;
 const BUILDERS = new Set(['HttpParams', 'HttpHeaders', 'URLSearchParams', 'FormData']);
@@ -82,18 +83,13 @@ function typeKeys(ev, name) {
     };
     for (const unit of ev.units) {
       if (!unit.program) continue;
-      unit.program.traverse({
-        TSInterfaceDeclaration(p) {
-          const cur = idx.get(p.node.id.name) || new Set();
-          for (const k of members(p.node.body.body)) cur.add(k);
-          idx.set(p.node.id.name, cur);
-        },
-        TSTypeAliasDeclaration(p) {
-          if (p.node.typeAnnotation.type !== 'TSTypeLiteral') return;
-          const cur = idx.get(p.node.id.name) || new Set();
-          for (const k of members(p.node.typeAnnotation.members)) cur.add(k);
-          idx.set(p.node.id.name, cur);
-        },
+      traverseFast(unit.program.node, (n) => {
+        const body = n.type === 'TSInterfaceDeclaration' ? n.body.body
+          : n.type === 'TSTypeAliasDeclaration' && n.typeAnnotation.type === 'TSTypeLiteral' ? n.typeAnnotation.members : null;
+        if (!body) return;
+        const cur = idx.get(n.id.name) || new Set();
+        for (const k of members(body)) cur.add(k);
+        idx.set(n.id.name, cur);
       });
     }
     ev._typeIndex = idx;

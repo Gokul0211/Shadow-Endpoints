@@ -10,7 +10,7 @@ Modern SPAs don't put their API URLs in the HTML. They assemble them at runtime 
 
 ## What It Does
 
-Shadow Endpoints runs a multi-phase pipeline across every available evidence layer: static AST analysis, source map decompilation, dynamic browser instrumentation, GraphQL introspection, WebSocket discovery and automated authentication. It scores every candidate with a Bayesian confidence model. The result is a ranked, tiered endpoint list with full provenance for each finding.
+Shadow Endpoints runs a multi-phase pipeline across every available evidence layer: static AST analysis, source map decompilation, dynamic browser instrumentation, GraphQL introspection, WebSocket discovery and automated authentication. It ranks candidates using hand-set evidence weights. The result is a ranked, tiered endpoint list with full provenance for each finding.
 
 Evaluation results are being re-measured on SPABench v3.0.0 with the benchmark-specific rules removed from the scanner (see "Benchmark de-tuning" in `REFACTOR_NOTES.md`). Numbers will be added here only when produced by the benchmark's runner scripts.
 
@@ -23,13 +23,13 @@ Evaluation results are being re-measured on SPABench v3.0.0 with the benchmark-s
 - **Recursive lazy-loading feedback loop**: JS files discovered dynamically are fed back into the static phase, catching endpoints in chunks Phase 1 couldn't predict
 - **GraphQL introspection**: enumerates all queries, mutations and subscriptions, plus APQ (Automatic Persisted Query) detection
 - **WebSocket discovery**: static extraction, plus runtime monkey-patching of the native `WebSocket` constructor
-- **Bayesian confidence scoring**: 49 hand-set likelihood-ratio signals combined into a continuous score (0–100), plus the evidence the score rests on; learned weights are the next step (see `vibe/scanner-plan.md`, Phase E)
+- **Ranking** uses hand-set weights. See `core/scoring.py` for the current signal definitions.
 - **Security-relevant header mining**: client-set secrets (API keys, hard-coded bearer tokens) and server-read trust headers (`X-Internal-IP`, `X-User-Role`, `X-Tenant-Id`…), from JS, recovered source and live browser traffic
 - **De-obfuscation pre-pass**: `atob()`, `String.fromCharCode()`, hex escapes, `unescape()`, reversed strings and `eval(decoder(...))` wrappers are decoded before extraction
 - **Authentication automation**: form login, Playwright browser login, built-in TOTP MFA, Bearer token injection
 - **Vendor fingerprinting**: suppresses 65–80% of false positives from third-party library noise before scoring
 - **Scan cache**: SHA-256-keyed cache of fetched JS (see the note under `--cache` for its resume limitation)
-- **Multi-threaded static analysis**: 5–10x speedup via `ThreadPoolExecutor`; configurable worker count
+- **Concurrent fetching** with sorted per-file static processing.
 - **Excel export**: optional filterable spreadsheet alongside the JSON report
 
 ---
@@ -62,7 +62,7 @@ Finds every JavaScript bundle the target serves. Goes beyond `<script src>` tags
 ### Phase 1.5: Source Map Intelligence
 *`discovery/sourcemaps.py` → `SourceMapEngine`, `run_sourcemap_harvest`*
 
-For every JS bundle found, it checks manifest files, parses `//# sourceMappingURL=` directives, derives likely `.map` URLs, and decodes inline base64 maps. It decompiles the source maps back to TypeScript. That recovers `.service.ts` files (HTTP call signatures, type annotations), `environment.ts` (API base URLs, OAuth endpoints, staging server URLs) and `auth.service.ts`. Every original source path is catalogued, and `.d.ts` declaration files are probed. Recovered sources go through the full Phase-2 pipeline. On Target-A from the evaluation, this phase alone found 150 exclusive endpoints (35.6% of total), none of which any competing tool found.
+Maps can supply embedded original sources. A map with filenames alone does not recover source text. Each run stores maps separately. Counts of downloaded map documents and usable sources have different meanings.
 
 Related phases:
 - **Phase 1.5a: Next.js hidden chunk enumeration** probes `/_next/static/chunks/` for API-route and resolver bundles that HTML never links to (`discovery/chunks.py`).
@@ -155,7 +155,7 @@ A catch-all SPA fingerprint stops index.html fallbacks being counted as hits.
 Headless Chromium (via Playwright) navigates discovered routes at increasing depth while it:
 - Intercepts XHR and `fetch` requests at the network level, and patches `fetch` / `XMLHttpRequest` / `EventSource` / `sendBeacon` / axios / GraphQL-over-fetch at the prototype level. The injected script is in `dynamic/browser_scripts.py`.
 - Reads the webpack module registry directly through JavaScript evaluation to harvest modules that were never navigated to (**WebpackModuleGraphReconstructor**, `dynamic/webpack_runtime.py`).
-- Crawls actively: clicks admin/settings links, buttons, submit buttons, tabs, selects and hover targets, scrolls, and collects internal links for the next depth.
+- Active interactions are disabled by default. Navigation and page scripts can still cause side effects.
 - Mines `localStorage`/`sessionStorage` for API base URLs and inspects every IndexedDB store (**IndexedDBExtractor**, `dynamic/indexeddb.py`).
 - Runs **WebSocketDiscovery**, which monkey-patches the native `WebSocket` constructor (registered with `add_init_script`, so it survives navigation) to capture `ws://`/`wss://` connections and sampled messages.
 - Feeds live request and response headers to the security-header miner.
@@ -171,22 +171,16 @@ With an auth token, it injects the token into browser storage and re-visits comm
 ### Phase 4/5: Bayesian Confidence Scoring & Report
 *`core/scoring.py` → `BayesianConfidenceScorer`; `reporting/report.py` → `save_report()`*
 
-Every candidate passes through `BayesianConfidenceScorer.score()`:
+The score is a heuristic rank. The scoring class uses hand-set likelihood ratios and a provisional prior of 0.35, plus special cases and filtering. No score is a calibrated probability. Evidence categories can share the same underlying request. Multiple categories contribute a single ranking signal.
 
-```
-P(API | signals) = [ P(API) × ∏ LRᵢ ] / [ P(API) × ∏ LRᵢ + (1 − P(API)) ]
-```
+| Score | Report field `score_band` |
+|-------|---------------------------|
+| 85–100 | `HIGH_CONFIDENCE` |
+| 55–84 | `BACKEND_API` |
+| 30–54 | `LOW_CONFIDENCE` |
+| Below 30 | `NOISE_CANDIDATE` |
 
-The prior is `P(API) = 0.35`. There are 49 signals, each with a (hand-set, provisional) likelihood ratio, and 79 extraction types mapped to them. The score maps to a tier:
-
-| Score | Tier | Use case |
-|-------|------|---------|
-| ≥ 85 | `HIGH_CONFIDENCE` | Strong static or spec evidence (not observed at runtime) |
-| 55–84 | `BACKEND_API` | Penetration testing: verified list, minimal triage |
-| 30–54 | `LOW_CONFIDENCE` | Bug bounty: maximum reach, includes partial paths |
-| < 30 | `NOISE_CANDIDATE` | Filtered from output |
-
-`VERIFIED_API` is reserved for requests **observed in browser traffic** (runtime evidence): such an endpoint is scored 100. Nothing else may carry that label; spec-declared routes (OpenAPI, Actuator, WSDL, Next.js manifest, GraphQL introspection) are a separate evidence kind. Vendor source paths get an LR penalty of 0.2 before scoring. **EndpointProvenanceGraph** (`core/provenance.py`) adds up to +30 when independent categories (RUNTIME, SCHEMA, CONFIG, SOURCEMAP, STATIC, STORAGE, PROBE) confirm the same URL; endpoints supported only by inference (INFERRED, e.g. a `pages/api/<file>` route guessed from a file name) are left out of the report unless `--include-inferred` is given.
+`classification` describes the record separately. Only a browser request or response event for that method can earn 100 and support `VERIFIED_API`. A blocked or failed request may still produce a request event. The label establishes neither deployment nor successful access. Page hooks are attempts. A client header contributes `auth_header_observed` and leaves server-side `auth_required` unknown. Inference-only rows are omitted by default.
 
 The scorer also implements `calibrate_from_labels()`: MLE-based LR calibration from labeled ground truth, with Laplace smoothing (Jeffreys prior α = 0.5). It computes Wilson 95% CIs for per-tier precision reporting.
 
@@ -274,7 +268,7 @@ python main.py --target https://example.com \
 ```bash
 python main.py --target http://localhost:3001 \
   --login-url http://localhost:3001/login \
-  --api-login-url http://localhost:4001/api/auth/login \
+  --api-login-url http://localhost:3001/api/auth/login \
   --username admin --password secret
 ```
 
@@ -348,16 +342,17 @@ python main.py --target https://example.com --max-routes 10 --max-depth 2 --no-c
 | `--verbose` / `-v` | false | Enable debug logging (cache hits, rate-limit events, suppressed errors) |
 | `--quiet` | false | Hide scan progress output and print only the result paths. Setup prompts and errors are still shown |
 | `--include-inferred` | false | Also report endpoints supported only by inference (e.g. `pages/api` routes guessed from file names) |
-| `--no-probe` | false | Do not request well-known paths nothing references (common API paths, OpenAPI/Actuator/WSDL/Next.js/GraphQL locations, service-worker names, `.d.ts` guesses) |
-| `--scope HOST` | - | Treat HOST (and subdomains) as first-party besides the target's own site; repeatable. Credentials (tokens, cookies, API keys) are sent only to first-party hosts |
-| `--scope-strict` | false | Send no request (HTTP or browser) to hosts outside the scope; without it such requests are made but carry no credentials |
+| `--no-probe` | false | Suppress designated probes. Network access and derived map requests remain possible |
+| `--scope HOST` | - | Allow an asset host and subdomains without extending credential permission |
+| `--scope-strict` | false | Block out-of-scope HTTP and intercepted browser requests. Use network isolation for containment |
 | `--seed` | 0 | Seed for the scanner's own randomness |
 | `--openapi FILE` | - | Also write the discovered surface as an OpenAPI 3.0 JSON document (scores and evidence kinds as `x-` extensions; nothing invented) |
 | `--postman FILE` | - | Also write a Postman v2.1 collection |
 | `--export-min-score N` | 0 | Leave endpoints scoring below N out of the two exports |
 | `--max-requests` / `--max-bytes` | unlimited | Request / response-byte budget; once used up no further request is sent |
 | `--request-log` | *(none)* | JSON-lines log of every request (method, URL with secret-looking query values masked, status, bytes, seconds, phase). Headers and bodies are never logged |
-| `--verify-tls` | false | Verify TLS certificates (off by default, as in earlier versions) |
+| `--verify-tls` | true | Certificate checks enabled by default |
+| `--allow-interactions` | false | Enable active browser interaction on disposable fixtures. May change application state |
 | `--disable-phase` | *(none)* | Skip a pipeline phase (repeatable): `1.5 2 1.55 1.6 1.75 1.8 1.85 3 1.5b`. Phase 1 always runs |
 | `--disable-extractor` / `--only-extractor` | *(none)* | Switch extractors off / run only the named ones (repeatable), for ablations. `--list-extractors` prints the names |
 
@@ -367,12 +362,25 @@ They are never written to the report: the `run.args` block shows them as `<redac
 
 **Run metadata.** Every report has a `run` block: scanner git SHA and dirty flag, Python and package versions, a hash
 of the result-relevant configuration, arguments (secrets redacted), wall time and request counts per phase, HTTP
-totals, per-extractor sightings and error counts, and `swallowed_errors` (errors the scanner survived, by module).
+totals, per-extractor sightings and error counts, `swallowed_errors` (errors the scanner survived, by module),
+`dropped_sightings` (how many URLs each filter rule rejected) and `source_sha256` (digest of the scanner's own source,
+which identifies an uncommitted version).
 
 **Tests and offline benchmark.** `python -m unittest discover -s tests` runs the unit tests and the offline SPABench
 regression tests (needs the SPABench checkout next to this repository, or `SPABENCH_DIR`; they are skipped otherwise).
 `python tools/offline_bench.py [--disable-extractor NAME ...]` runs the static phase on SPABench's own files with no
 network and scores it with `evaluate.py`.
+
+**Offline tools.** They read local files only, send no requests and never overwrite an output file.
+
+| Command | What it does | Exit status |
+|---|---|---|
+| `python tools/inventory.py DIR --out NEW.json` | The operations a source tree or a shipped build can call. An unseen method is `null`, never GET. `--services` names backends; `--maps embedded` also reads originals inside source maps (withheld by default) | 0 complete, 2 partial, 1 nothing analysed |
+| `python tools/literal_check.py EXPECTED.json DIR --out LABELS.json` | Is each expected path written out in the files? Uses no scanner code, so it can serve as the reference. Run it before opening an inventory | - |
+| `python tools/diff_reports.py OLD.json NEW.json` | Client references added, removed or uncertain between two inventories or reports | 0 same, 1 different, 2 one side incomplete |
+
+An inventory of a build says what the client contains. It does not say that a feature is used or that the server still
+supports it.
 
 ---
 
@@ -384,41 +392,32 @@ Every run is non-destructive and writes to a per-target folder:
 output/<domain>/
 ├── json/<domain>_<YYYYmmdd_HHMMSS>.json     ← the report
 ├── excel/<domain>_<YYYYmmdd_HHMMSS>.xlsx    ← same endpoints as a spreadsheet
-├── sourcemaps/{maps,extracted}/              ← downloaded .map files + recovered sources
+├── sourcemaps/run-*/{maps,extracted}/              ← downloaded .map files + recovered sources
 └── backend/                                  ← saved OpenAPI / actuator / backend-map artifacts
 ```
 
-Each endpoint entry carries full provenance (real example from SPABench):
+Each row carries its own method evidence. This illustrative excerpt omits some fields.
 
 ```json
 {
-  "endpoint": "http://localhost:3002/api/admin/users/",
-  "method": "PATCH",
-  "parameters": ["generateReport", "getMonthlyReport", "role"],
-  "type": "RPC_HTTP_CALL_DYNAMIC",
-  "source": "main.js",
+  "endpoint": "https://app.example.test/api/items",
+  "method": "GET",
+  "method_inferred": false,
+  "type": "DYNAMIC_XHR_INTERCEPT",
   "classification": "VERIFIED_API",
   "confidence_score": 100,
-  "auth_required": true,
-  "auth_method": "bearer",
-  "origin": {
-    "is_vendor": false,
-    "extraction_type": "RPC_HTTP_CALL_DYNAMIC",
-    "provenance": ["RUNTIME"],
-    "provenance_sources": 1
-  },
-  "tags": ["verified_dynamic", "api_path", "non_get_method"]
+  "score_band": "HIGH_CONFIDENCE",
+  "auth_required": null,
+  "auth_header_observed": false,
+  "origin": {"evidence_kinds": ["runtime"]},
+  "tags": ["verified_dynamic"]
 }
 ```
 
-The `tags` array holds the Bayesian signals that fired, and shows exactly why an endpoint got its score. Look at the tags on any endpoint and you'll see why it landed at that confidence level. You can then decide whether to trust it without re-running the scan. `type` is the extraction technique, and `origin.provenance` lists the independent evidence categories.
+The `evidence` array includes individual sightings. A report can contain sensitive URLs, source paths and other application data. Keep raw artifacts private.
 
-The report's top-level sections:
-
-| Key | Contents |
+| Report field | Meaning |
 |---|---|
-| `scan_metadata` | scanner version, timestamp, target, capabilities, Phase-3 status, Bayesian scorer configuration |
-| `summary` | endpoint count per classification |
 | `tier_statistics` | per-tier counts with Wilson 95% CI support (`BayesianConfidenceScorer.tier_statistics()`) |
 | `endpoints` | all endpoints, sorted by confidence. GraphQL operations appear as `…/graphql#OperationName` |
 | `security_findings` | admin panels, auth / debug endpoints, staging URLs, internal IPs, WebSockets, exposed GraphQL, plus HIGH/CRITICAL header findings |
@@ -456,7 +455,7 @@ The full table is `BayesianConfidenceScorer.LR` in `shadow_scanner/core/scoring.
 
 ## Noise Filtering
 
-The **unified blocklist** in `shadow_scanner/config.py` (67 keywords, 44 regex patterns) is the single source of truth. It covers:
+The **unified blocklist** in `shadow_scanner/config.py` is the single source of truth. It covers:
 - Font/CSS noise (`helvetica`, `animation-timing-function`)
 - Angular internals (`ngDirectiveDef`, `ngModuleDef`)
 - Build/tooling artifacts (`node_modules`, webpack internals)
@@ -469,7 +468,8 @@ The **unified blocklist** in `shadow_scanner/config.py` (67 keywords, 44 regex p
 - Angular Module Federation lazy-load path artifacts
 - SPA front-end router paths (pure client-side navigation, no backend call)
 
-`LibraryFingerprint` (`core/scoring.py`) also identifies vendor code through path indicators (`node_modules`), library name signatures and file-hash patterns, and applies an aggressive LR penalty before scoring. This module alone suppresses 65–80% of the false positives that regex-based extractors produce on production targets. Before any extractor runs, a pre-processing stage (`static/stages/preprocessing.py`) neutralises comment lines, TypeScript type unions, test-framework labels and route-map keys.
+A URL read from a call to a known HTTP client skips the spelling rules: `POST /login` and `/api/v1/timesheets` are
+requests even though they look like a page route and a font name. `LibraryFingerprint` supplies vendor indicators. The false-positive effect of these rules requires independent measurement.
 
 ---
 
@@ -498,27 +498,24 @@ The **unified blocklist** in `shadow_scanner/config.py` (67 keywords, 44 regex p
 
 | Method | How |
 |--------|-----|
-| Form login | `requests`-based POST to the login endpoint: fast, no browser. Auto-detects field names and CSRF tokens; on HTTP 405 it retries common API login paths |
+| Form login | POST to the explicitly selected same-origin login URL without retrying guessed paths |
 | Browser login | Playwright fills and submits the login form; handles JS-rendered SPAs |
 | TOTP MFA | Built-in RFC 6238 TOTP code generation during browser login (no `pyotp` needed) |
-| Bearer token | Injects `Authorization: Bearer <token>` into all requests and into browser storage for Phase 3 |
+| Bearer token | Scanner-supplied authorization is restricted to the target origin. Browser redirects require separate validation |
 | Pre-captured cookies | Parses a `name=value; name2=value2` string into session cookies |
 | Interactive | Prompts for cookie name/value pairs at runtime |
 
 Tokens are harvested automatically from login responses, `localStorage`/`sessionStorage` and common `window` globals.
 
-**Current limitation:** Full SAML 2.0 and OIDC assertion workflows are not yet supported. Endpoints behind these auth walls are still found by static analysis, because Phase 2 reads publicly served JS regardless of auth state. Only Phase 3 dynamic navigation is restricted.
+Automated login is restricted to the target origin. Login failure stops the run. Browser redirects, SSO and cookie handoff still require dedicated validation. Use isolated local fixtures and synthetic credentials. Scoped HTTP requests do not automatically follow redirects. The CLI disables Requests environment settings including implicit proxy and .netrc configuration.
 
 ---
 
 ## Performance
 
-*These timings come from earlier measurements on production targets and are not regenerated by a script; treat them as indicative. Per-phase wall time and request counts of every scan are now recorded in the report's `run` block.*
+The run metadata covers setup and instrumented phases up to report assembly. Record end-to-end time separately when comparing exports. The request counter includes HTTP retries and intercepted browser requests. The byte threshold applies after buffering HTTP response bodies and excludes browser bytes.
 
-Benchmarked on MacBook Pro M2, 16 GB RAM, 100 Mbps connection:
-
-| Target | Total Time | Phase 3 Time | Notes |
-|--------|------------|-------------|-------|
+--------|------------|-------------|-------|
 | Angular 8 SPA (9.4 MB bundle) | ~25 min | ~18 min | 26 source maps |
 | Angular 17 Module Federation (~60 MB) | ~43 min | ~32 min | 4 source maps, 24 micro-frontends |
 
@@ -541,6 +538,9 @@ refactored/
 ├── pyproject.toml  Dockerfile    packaging (pinned versions), image with Node + Playwright
 ├── analysis/                     Node.js value-flow sidecar (Babel): src/*.js, test/*.test.js
 ├── tools/offline_bench.py        static phase vs SPABench's own files, no network/Docker
+├── tools/inventory.py            operations in a local source tree or build (offline)
+├── tools/literal_check.py        independent text-presence check, no scanner code
+├── tools/diff_reports.py         what changed between two inventories or reports
 ├── tests/                        Python unit + offline-benchmark regression tests
 └── shadow_scanner/
     ├── __main__.py               python -m shadow_scanner
@@ -662,15 +662,20 @@ Benchmark test-case IDs (`EP-…`, `TC-…`) were removed from the comments toge
 
 ## Limitations
 
-**Authentication ceiling:** SAML 2.0 and full OIDC federation workflows are not yet supported. The static phases still analyze publicly served JS; only Phase 3 navigation is blocked by these flows.
+**Authentication ceiling.** Cross-origin automated login and federated sign-in are unsupported. Restricted access may affect every phase.
 
-**Heavy obfuscation:** Standard minification and variable renaming are fully handled. Build-time encrypted configurations, WebAssembly-based routing paths, and control-flow flattening with rotation-shifted string arrays need deobfuscation beyond the current Phase 2 scope.
+**Heavy obfuscation.** The analyzer supports a bounded subset of transformations. Recovery on other toolchains is unknown.
 
-**Source map dependency:** when source maps are exposed, the original TypeScript/JSX sources become analysable (this is where the value-flow analysis gains most). Targets that restrict `.map` access get less coverage from this phase; every other phase runs normally.
+**Unknown methods.** In the main report an unseen method is shown as GET with `method_inferred: true`, and both exports
+mark it. The inventory reports `null`. Do not count an inferred GET as a found GET.
+
+**Single-file components.** Only the `<script>` part of `.vue` and `.svelte` files gets value-flow analysis.
+
+**Source map dependency.** Source availability varies by build. Record which original files were supplied in each run.
 
 **Framework coverage:** results exist only for SPABench v3 (Angular, React, Vue, Next.js), which is a *development* set for this scanner. Svelte, SvelteKit, Remix and Astro have not been evaluated; held-out evaluation is planned (`vibe/remaining-work.md`).
 
-**No production false-positive rate is claimed.** Earlier versions of this document quoted a `<1%` rate from 50-endpoint spot checks; the interval was miscomputed (the 95% Wilson upper bound for 0/50 is 7.1%, not 5.8%) and the targets were also used while developing the scanner, so the figure is withdrawn. Evaluation is on SPABench and on held-out applications with ground truth.
+**No production false-positive rate is claimed.** Earlier versions of this document quoted a `<1%` rate from 50-endpoint spot checks; the interval was miscomputed (the 95% Wilson upper bound for 0/50 is 7.1%, not 5.8%) and the targets were also used while developing the scanner, so the figure is withdrawn. Held-out evaluation is pending.
 
 ### Fixed bugs
 

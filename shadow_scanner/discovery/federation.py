@@ -7,7 +7,7 @@ from collections import deque
 import requests
 from bs4 import BeautifulSoup, Comment
 
-from shadow_scanner.config import COMMON_ENDPOINTS, LOW_VALUE_JS, is_ignored_url
+from shadow_scanner.config import COMMON_ENDPOINTS, is_ignored_url, is_low_value_js
 from shadow_scanner import config
 from shadow_scanner.core import diagnostics
 class EnhancedFederationHunter:
@@ -23,7 +23,8 @@ class EnhancedFederationHunter:
     def run(self):
         print("\n[PHASE 1] Discovery (JS + JSON)")
 
-        self.check_config_files()
+        if config.PROBING_ENABLED:
+            self.check_config_files()
         self.crawl_html()
 
         print("  Deep scanning JavaScript files...")
@@ -36,7 +37,7 @@ class EnhancedFederationHunter:
                 continue
             processed_files.add(url)
 
-            if any(x in url.lower() for x in LOW_VALUE_JS):
+            if is_low_value_js(url):
                 continue
 
             try:

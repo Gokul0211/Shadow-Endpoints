@@ -20,14 +20,15 @@ from shadow_scanner.core import diagnostics
 class LibraryFingerprint:
     """Identifies source files that belong to third-party libraries."""
 
-    VENDOR_INDICATORS = [
-        'node_modules', 'webpack', 'chunk', 'vendor', 'min.js',
-        'react', 'angular', 'vue', 'axios', 'jquery', 'lodash', 'moment',
-        'xlsx', 'sheetjs', 'chart.js', 'd3', 'fontawesome'
-    ]
+    # A directory or file NAMED after a library. Matching substrings of the whole path instead made every `.vue`
+    # component, every `chunk-*.js` and every content-hashed file (all of a Vite / Webpack build) "vendor" code.
+    _VENDOR = re.compile(
+        r'(?:^|/)(?:node_modules|vendors?|webpack)(?:/|$)'
+        r'|(?:^|/)(?:webpack|vite|rollup|babel|jest|karma)[\w.-]*\.(?:config|conf)\.[mc]?[jt]s$'     # build tooling
+        r'|(?:^|/)(?:npm\.|chunk-)?(?:vendors?|react(?:-dom)?|angular|vue|axios|jquery|lodash|moment|xlsx|sheetjs|chart|d3|fontawesome)'
+        r'(?:[.~@-][\w.~@-]*)?\.m?js$')
     # FIX BUG-1: Application bundle filenames that must NEVER be classified as
-    # vendor code even if they contain a VENDOR_INDICATORS substring (e.g.
-    # 'bundle.js' contains 'bundle' — but it IS the app's primary bundle).
+    # vendor code even if they sit in a vendor-looking directory.
     # Also covers Angular/Vite/Nuxt entry-point naming conventions.
     _APP_BUNDLE_NAMES = frozenset([
         'bundle.js', 'main.js', 'app.js', 'index.js', 'entry.js',
@@ -46,37 +47,13 @@ class LibraryFingerprint:
         # Check both the bare filename and the last path component so that
         # 'http://localhost:3001/dist/bundle.js' is handled correctly.
         basename = path_lower.split('/')[-1].split('\\')[-1]
-        if basename in LibraryFingerprint._APP_BUNDLE_NAMES:
+        if basename in LibraryFingerprint._APP_BUNDLE_NAMES and 'node_modules/' not in path_lower:
             return False
         # Also match *.worker.js files — they're app-authored, not library code
         if basename.endswith('.worker.js'):
             return False
 
-        # FIX BUG-E-CHUNK: Next.js emits application code (page handlers, GraphQL
-        # resolvers, services) as hashed bundles under /_next/static/chunks/.
-        # The generic 'chunk' VENDOR_INDICATOR below would misclassify every one
-        # of these as vendor code, applying a confidence penalty that drops real
-        # App-E endpoints below the keep threshold. Treat the Next.js app-chunk
-        # directory as application code. Genuine third-party chunks still carry a
-        # 'node_modules'/'vendor' marker and fall through to the indicator scan.
-        if '/_next/static/chunks/' in path_lower and not (
-            'node_modules' in path_lower or 'vendor' in path_lower):
-            return False
-
-        # Check for known vendor paths/names
-        for ind in LibraryFingerprint.VENDOR_INDICATORS:
-            if ind in path_lower:
-                return True
-
-        # Check for hashes often found in vendor chunks (e.g., 2.7b57cd2c.chunk.js)
-        # 8+ hex chars usually indicate a built artifact
-        if re.search(r'[a-f0-9]{8,}', path_lower):
-            # But exclude typical main application files if clearly named
-            if 'main.' in path_lower or 'app.' in path_lower or 'index.' in path_lower:
-                return False
-            return True
-
-        return False
+        return bool(LibraryFingerprint._VENDOR.search(re.sub(r'^[a-z]+://[^/]*', '', path_lower).split('?')[0]))
 
 # ==============================================================================
 # CLASS: ENDPOINT CLASSIFIER (Confidence Tiering)
@@ -134,8 +111,7 @@ class EndpointClassifier:
 # ==============================================================================
 class BayesianConfidenceScorer:
     # ── Prior ────────────────────────────────────────────────────────────────
-    # P(API | candidate string) — empirically calibrated: ~35% of string-like
-    # candidates extracted from a typical SPA bundle are genuine API endpoints.
+    # Historical ranking parameter. No independent calibration has been established.
     # Override at class level before scanning to adjust for target density.
     PRIOR: float = 0.35
 
@@ -249,13 +225,7 @@ class BayesianConfidenceScorer:
         'WEBSOCKET_DYNAMIC_VAR':        ['websocket_url'],
         'WEBSOCKET_STATIC_LITERAL':     ['websocket_url'],
         'WEBSOCKET':                    ['websocket_url'],
-        # UPGRADE: New runtime interception types
-        'RUNTIME_SSE':                  ['verified_dynamic'],
-        'RUNTIME_BEACON':               ['verified_dynamic'],
-        'RUNTIME_GRAPHQL':              ['verified_dynamic', 'gql_tag'],
-        'RUNTIME_AXIOS':                ['verified_dynamic'],
-        'RUNTIME_FETCH':                ['verified_dynamic'],
-        'RUNTIME_XHR':                  ['verified_dynamic'],
+        'RUNTIME_GRAPHQL':              ['gql_tag'],
         'NEW_URL_CONSTRUCTOR':          ['fetch_api'],
         'NEW_URL_TEMPLATE':             ['fetch_api'],
         'NAMED_AXIOS_INSTANCE':         ['angular_wrapper'],
@@ -346,7 +316,7 @@ class BayesianConfidenceScorer:
         if extra_signals:
             signals.extend(extra_signals)
 
-        if 'verified_dynamic' in signals:
+        if is_runtime(extraction_type):
             return (100, 'VERIFIED_API', signals)
         if 'library_artifact' in signals:
             p = 0.02
@@ -365,15 +335,8 @@ class BayesianConfidenceScorer:
             p_num = p_prior * lr_prod
             p = p_num / (p_num + (1.0 - p_prior))
 
-        score_int = min(100, max(1, round(p * 100)))
-        if score_int >= cls.TIER_VERIFIED:
-            cat = 'HIGH_CONFIDENCE'      # high score, NOT observed at runtime
-        elif score_int >= cls.TIER_BACKEND:
-            cat = 'BACKEND_API'
-        elif score_int >= cls.TIER_LOW_CONF:
-            cat = 'LOW_CONFIDENCE'
-        else:
-            cat = 'NOISE_CANDIDATE'
+        score_int = min(99, max(1, round(p * 100)))
+        cat = cls.score_band(score_int)
 
         if score_int < 40 and cat in ('NOISE_CANDIDATE', 'LOW_CONFIDENCE'):
             if is_vendor or 'array_harvest' in signals or 'frontend_route_nav' in signals:
@@ -524,21 +487,31 @@ class BayesianConfidenceScorer:
         return calibrated
 
     @classmethod
+    def score_band(cls, score):
+        if score >= cls.TIER_VERIFIED:
+            return 'HIGH_CONFIDENCE'
+        if score >= cls.TIER_BACKEND:
+            return 'BACKEND_API'
+        if score >= cls.TIER_LOW_CONF:
+            return 'LOW_CONFIDENCE'
+        return 'NOISE_CANDIDATE'
+
+    @classmethod
     def tier_statistics(
         cls,
         results: list[dict],
-        ground_truth_tps: set[str] | None = None,
+        ground_truth_tps: set[tuple[str, str]] | None = None,
     ) -> dict:
         """Compute per-tier counts and Wilson confidence intervals.
 
         Produces the statistical summary required for academic reporting.
-        When ``ground_truth_tps`` is provided (a set of known-TP URLs, e.g.
+        When ``ground_truth_tps`` is provided (known-TP (URL, method) pairs, e.g.
         from a benchmark evaluator), also computes per-tier precision with 95%
         Wilson CIs.
 
         Args:
             results: List of endpoint dicts as produced by save_report().
-            ground_truth_tps: Optional set of URLs known to be true positives.
+            ground_truth_tps: Optional set of (URL, method) pairs.
                 When present, enables precision CI computation per tier.
 
         Returns:
@@ -551,20 +524,22 @@ class BayesianConfidenceScorer:
 
         Z = 1.96  # 95% confidence intervals throughout
 
+        if ground_truth_tps is not None and any(
+                not isinstance(k, tuple) or len(k) != 2 for k in ground_truth_tps):
+            raise ValueError("Labels must be (URL, method) pairs")
         counts: Counter = Counter()
+        positives: Counter = Counter()
         for ep in results:
-            cat = ep.get('classification', ep.get('category', 'UNKNOWN'))
+            cat = cls.score_band(ep['confidence_score'])
             counts[cat] += 1
+            if ground_truth_tps is not None and (ep['endpoint'], ep['method']) in ground_truth_tps:
+                positives[cat] += 1
 
         tiers_out = {}
         for cat, n in counts.most_common():
             entry: dict = {'count': n}
             if ground_truth_tps is not None:
-                tp_in_tier = sum(
-                    1 for ep in results
-                    if ep.get('classification', ep.get('category', '')) == cat
-                    and ep.get('endpoint', ep.get('url', '')) in ground_truth_tps
-                )
+                tp_in_tier = positives[cat]
                 lo, hi = cls.wilson_ci(tp_in_tier, n, Z)
                 entry['true_positives']           = tp_in_tier
                 entry['precision_point_estimate'] = round(tp_in_tier / n, 4) if n else 0.0
@@ -575,10 +550,7 @@ class BayesianConfidenceScorer:
         total_n = len(results)
         totals: dict = {'total_output': total_n}
         if ground_truth_tps is not None:
-            total_tp = sum(
-                1 for ep in results
-                if ep.get('endpoint', ep.get('url', '')) in ground_truth_tps
-            )
+            total_tp = sum(positives.values())
             lo_all, hi_all = cls.wilson_ci(total_tp, total_n, Z)
             totals['true_positives']           = total_tp
             totals['precision_point_estimate'] = round(total_tp / total_n, 4) if total_n else 0.0

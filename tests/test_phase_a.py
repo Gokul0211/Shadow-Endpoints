@@ -28,7 +28,7 @@ def entries(an, url):
 class EvidenceKinds(unittest.TestCase):
     def test_kinds_are_exact(self):
         self.assertEqual(evidence_kind('DYNAMIC_XHR_INTERCEPT'), 'runtime')
-        self.assertEqual(evidence_kind('RUNTIME_FETCH'), 'runtime')
+        self.assertEqual(evidence_kind('RUNTIME_FETCH'), 'attempt')
         self.assertEqual(evidence_kind('OPENAPI_SPEC'), 'spec')
         self.assertEqual(evidence_kind('NEXTJS_API_PROBE'), 'probe')
         self.assertEqual(evidence_kind('INDEXEDDB_CACHED_URL'), 'storage')

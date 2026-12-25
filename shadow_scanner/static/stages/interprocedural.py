@@ -39,7 +39,7 @@ class InterproceduralMixin:
         )
         # Pattern C: object shorthand method — { url(path) { return ... } }
         _OBJ_METHOD = re.compile(
-            r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(([^)]{0,80})\)\s*'
+            r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(([^)]{0,80})\)\s*'
             r'\{[^{}]{0,300}?return\s+([^;{}]{4,200});',
             re.DOTALL
         )

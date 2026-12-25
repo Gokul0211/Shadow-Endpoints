@@ -104,30 +104,27 @@ Examples:
     parser.add_argument('--export-min-score', type=int, default=0, metavar='N',
                         help='Leave endpoints scoring below N out of --openapi / --postman (default 0).')
     parser.add_argument('--scope', action='append', default=[], metavar='HOST',
-                        help='Treat HOST (and its subdomains) as first-party in addition to the target\'s own site '
-                             '(repeatable). Credentials (tokens, cookies) are sent only to first-party hosts.')
+                        help='Allow asset requests to HOST and subdomains. Does not grant credential access.')
     parser.add_argument('--scope-strict', action='store_true',
-                        help='Do not send any request (HTTP or browser) to a host outside the scope. Without this '
-                             'flag such requests are still made (public scripts, fonts) but carry no credentials.')
+                        help='Block out-of-scope HTTP and intercepted browser requests. This is not a network sandbox.')
     parser.add_argument('--seed', type=int, default=0, metavar='N',
                         help='Seed for the scanner\'s own randomness (request jitter); default 0.')
     parser.add_argument('--include-inferred', action='store_true',
                         help='Also report endpoints supported only by inference (e.g. pages/api/<file> routes '
                              'guessed from file names); they are left out by default.')
     parser.add_argument('--no-probe', action='store_true',
-                        help='Do not request well-known paths that nothing references (common API '
-                             'paths, OpenAPI/Actuator/WSDL/Next.js/GraphQL locations, service-worker '
-                             'names, .d.ts guesses). URLs the target\'s code references are still '
-                             'fetched. Probe-derived findings are always tagged as such in the report.')
+                        help='Disable designated probes. Network access and derived map requests can still occur.')
     parser.add_argument('--max-requests', type=int, default=None, metavar='N',
                         help='Stop sending HTTP requests after N requests (budget; default: unlimited).')
     parser.add_argument('--max-bytes', type=int, default=None, metavar='BYTES',
-                        help='Stop sending HTTP requests once N response bytes were received.')
+                        help='Stop new sends after N buffered HTTP body bytes. Browser bytes are excluded.')
     parser.add_argument('--request-log', type=str, default=None, metavar='FILE',
                         help='Write one JSON line per request (method, URL with secret query values '
                              'masked, status, bytes, seconds, phase). Headers and bodies are never logged.')
-    parser.add_argument('--verify-tls', action='store_true',
-                        help='Verify TLS certificates (default: off, as in earlier versions).')
+    parser.add_argument('--verify-tls', action='store_true', default=True,
+                        help='Verify TLS certificates (enabled by default).')
+    parser.add_argument('--allow-interactions', action='store_true',
+                        help='Permit active browser interactions on disposable test fixtures. May change data.')
     parser.add_argument('--resume', action='store_true',
                         help='Resume a previous scan using the cache file specified by --cache. '
                              'Skips already-fetched JS files. Requires --cache.')
@@ -175,19 +172,19 @@ def _resolve_target(args):
     return target
 
 
-def _check_connectivity(target):
+def _check_connectivity(target, session):
     """Fail fast if the target is unreachable; warn on 403 / SSL problems."""
     # DEBUG: Test connection BEFORE starting scan
     print(f"\n[DEBUG] Testing connection to {target}...")
     try:
-        test_resp = requests.get(target, timeout=10, verify=False)
+        test_resp = session.get(target, timeout=10)
         print(f"[DEBUG] ✓ Connection successful (Status: {test_resp.status_code})")
         if test_resp.status_code == 403:
             print("[!] WARNING: Got 403 Forbidden. Site may block python-requests.")
             print("[!] Consider using different User-Agent or checking for WAF/Cloudflare.")
     except requests.exceptions.SSLError as e:
         print(f"[!] SSL Error: {e}")
-        print("[!] Continuing with verify=False...")
+        raise
     except requests.exceptions.ConnectionError as e:
         print(f"[X] FATAL: Cannot connect to target: {e}")
         print("[X] Check your internet connection or if the site is down.")
@@ -201,6 +198,7 @@ def _build_session():
     """requests.Session with a realistic browser User-Agent."""
     # Setup session with realistic User-Agent
     session = requests.Session()
+    session.trust_env = False
     session.headers.update({
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8',
@@ -264,7 +262,7 @@ def _authenticate(args, session, target):
         auth_engine.summary()
 
         if not success:
-            print("\n[!] Login failed — scan will continue without authentication")
+            raise RuntimeError('Login failed. Stopping to avoid measuring an unintended anonymous session.')
 
     elif args.cookies:
         # ── Strategy 3: Pre-captured cookie string ───────────────────
@@ -388,21 +386,19 @@ def main():
             config.PROBING_ENABLED = False
             print("[*] Probing disabled (--no-probe)")
         target = _resolve_target(args)
-        _check_connectivity(target)
         _configure_verbose_logging(args)
         rate_limiter = _build_rate_limiter(args)
         recorder = RunRecorder()
         random.seed(args.seed)
         scope = Scope(target, args.scope, args.scope_strict)
-        for _u in (args.login_url, getattr(args, 'api_login_url', None)):
-            if _u:
-                scope.add(_u)            # credentials go to the login host the user named
         session = HttpClient(_build_session(), rate_limiter=rate_limiter, scope=scope,
                              max_requests=args.max_requests, max_bytes=args.max_bytes,
                              verify=True if args.verify_tls else None,
                              log_path=args.request_log)
         recorder.http = session
         args._recorder = recorder          # not a CLI option; never serialised (see run_meta)
+        session.set_phase('setup')
+        _check_connectivity(target, session)
         cookies, auth_headers = _authenticate(args, session, target)
         _report_worker_config(args)
         scan_cache = _build_scan_cache(args)

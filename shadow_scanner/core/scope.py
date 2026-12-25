@@ -3,17 +3,13 @@ Scope and credential isolation.
 
 A scan has a *target* (the URL given on the command line). Two separate rules follow from it:
 
-  1. Credentials (Authorization / Cookie / API-key headers, session cookies, the bearer token injected into the
-     browser) are sent ONLY to first-party hosts: the target's host (any port), subdomains of its site, hosts named
-     with --scope, and the host of an explicit login URL. A script fetched from a public CDN or an analytics host
-     never receives them (earlier versions attached the token to every request).
+  1. The HTTP session and injected authentication headers are restricted to the target origin.
+     Scope extensions grant asset access only.
   2. With --scope-strict, requests to any other host are not sent at all (HttpClient raises OutOfScope; the
      browser aborts them). Without it they are still allowed (public scripts and sibling resources are read by
      many scans) but go out without credentials.
 """
 import urllib.parse
-
-from shadow_scanner.config import is_first_party
 
 CREDENTIAL_HEADERS = frozenset({
     'authorization', 'proxy-authorization', 'cookie', 'x-api-key', 'x-auth-token', 'x-access-token',
@@ -32,6 +28,16 @@ def _host(url):
         return ''
 
 
+def origin(url):
+    try:
+        p = urllib.parse.urlsplit(url)
+        if p.scheme not in ('https', 'http') or not p.hostname or p.username is not None:
+            return None
+        return p.scheme, p.hostname, p.port if p.port is not None else (443 if p.scheme == 'https' else 80)
+    except ValueError:
+        return None
+
+
 class Scope:
     def __init__(self, target, extra_hosts=(), strict=False):
         self.target = target
@@ -44,8 +50,7 @@ class Scope:
 
     def add(self, host_or_url):
         """Allow a host (or the host of a URL) as first-party."""
-        h = host_or_url if '/' not in host_or_url else _host(host_or_url)
-        h = h.lower().split(':')[0].strip('.')
+        h = _host(host_or_url if '://' in host_or_url else '//' + host_or_url).strip('.')
         if h:
             self.extra.add(h)
 
@@ -53,7 +58,7 @@ class Scope:
         h = _host(url)
         if not h:
             return False
-        if is_first_party(url, self.target):
+        if h == _host(self.target):
             return True
         return any(h == e or h.endswith('.' + e) for e in self.extra)
 
@@ -67,7 +72,8 @@ class Scope:
         return self.first_party(url)
 
     def credentials_ok(self, url):
-        return self.first_party(url)
+        dest = origin(url)
+        return dest is not None and dest == origin(self.target)
 
     def safe_headers(self, headers):
         """A copy of `headers` without credential-bearing entries."""

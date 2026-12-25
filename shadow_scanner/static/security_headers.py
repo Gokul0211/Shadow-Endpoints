@@ -166,12 +166,8 @@ class SecurityHeaderExtractor:
         Feed real headers observed on the wire (Playwright request/response) into
         the same finding store as static analysis.
 
-        This is the highest-fidelity source: unlike static code, live headers carry
-        the ACTUAL VALUE the client sent (so hardcoded secrets are concrete, not
-        templated) and reveal headers that only appear after minification/env
-        substitution.  `direction` is 'client_set' (what the SPA sent) or
-        'server_read' (reflected/echoed by the server — treated as a trust-input
-        signal so IP/role/tenant headers escalate exactly like req.headers[...]).
+        Only header names are retained. Response headers do not demonstrate
+        that server code reads or trusts a corresponding request header.
 
         `headers` is a dict (Playwright `request.all_headers()` /
         `response.all_headers()`). Never raises.
@@ -180,13 +176,13 @@ class SecurityHeaderExtractor:
             if not headers:
                 return
             src = source or 'live'
-            for name, value in headers.items():
+            for name in headers:
                 if not name:
                     continue
                 # Playwright lower-cases header names; that's fine — _classify()
                 # keys on lower-case anyway, and _record() re-lowers.
-                self._record(str(name), direction, src,
-                             value=str(value) if value is not None else None)
+                # Live values include user credentials. Never persist or label them as literals.
+                self._record(str(name), direction, src)
         except Exception as _exc:
             logger.debug(f"[SecurityHeader] live suppressed: {_exc}")
 
@@ -231,12 +227,11 @@ class SecurityHeaderExtractor:
         key = (name_lower, direction)
         prior = self._found.get(key)
         if prior:
-            # Keep the highest severity + remember a concrete value if we got one.
+            # Retain the signal only, never the underlying value.
             if self._sev_rank(severity) < self._sev_rank(prior['severity']):
                 prior['severity'] = severity
-            if leaked and not prior.get('leaked_value'):
-                prior['leaked_value'] = value
-                prior['note'] = prior['note'] + ' Hardcoded value present.'
+            if leaked:
+                prior['secret_like_literal'] = True
             if source and source not in prior['sources']:
                 prior['sources'].append(source)
             return
@@ -250,8 +245,7 @@ class SecurityHeaderExtractor:
             'sources':     [source] if source else [],
         }
         if leaked:
-            finding['leaked_value'] = value
-            finding['note'] = note + ' Hardcoded value present.'
+            finding['secret_like_literal'] = True
         self._found[key] = finding
 
     # ── client-set detection ──────────────────────────────────────────────────
@@ -259,7 +253,7 @@ class SecurityHeaderExtractor:
         # (a) object-literal keys:  'X-Api-Key': <val>   or   "X-Foo": <val>
         #     capture an optional following string literal as the value.
         obj_re = re.compile(
-            r'''(['"]?)(''' + self._HYPHENATED + r''')\1\s*:\s*'''
+            r'''(['"]?)(?<![A-Za-z])(''' + self._HYPHENATED + r''')\1\s*:\s*'''
             r'''(?:(['"`])([^'"`]{0,160})\3)?''',
             re.IGNORECASE)
         for m in obj_re.finditer(code):

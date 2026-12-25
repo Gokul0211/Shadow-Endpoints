@@ -23,7 +23,8 @@ _HOLE = re.compile(r'\{[^{}/]*\}')
 
 def norm(url):
     p = urllib.parse.urlsplit(url)
-    return _HOLE.sub('{}', p.path or '/')
+    path = _HOLE.sub('{}', p.path or '/')
+    return path + '#' + p.fragment if p.fragment and path.rstrip('/').endswith('/graphql') else path
 
 
 def load_truth(path, app):

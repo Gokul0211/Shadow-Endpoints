@@ -151,7 +151,8 @@ def is_ignored_url(url: str) -> bool:
 
 _BLOCKED_KEYWORDS: list[str] = [
     # Font / CSS noise
-    'helvetica', 'arial', 'courier', 'times', 'verdana',
+    # (whole words only where the word could be a resource: /timesheets, /couriers - see _BLOCKED_PATTERNS)
+    'helvetica', 'verdana',
     '__html2canvas__', '_pseudoelement_',
     # Obvious garbage strings
     'klmnopqrstuvwxyz',
@@ -166,7 +167,7 @@ _BLOCKED_KEYWORDS: list[str] = [
     'caused by:', 'valid digit info',
     ' dis', ' jaj', ' jar', ' lup', ' rep', ' tup',
     # Framework file names
-    'on_property', 'template.html',
+    'template.html',
     # Excel / OOXML internals (SheetJS bundles)
     '/xl/worksheets/', 'SummaryInformation', 'DocumentSummaryInformation',
     'EncryptionInfo', 'EncryptedPackage', '!DataSpaces',
@@ -181,6 +182,8 @@ _BLOCKED_PATTERNS: list[str] = [
     # Protocol / URL noise
     r'^https?:$', r'^http:-', r'^http:/[^/]', r'^https?:px',
     r'^https?://[^/]*$',
+    # Font names (`/arial`, `/fonts/courier.woff`), Angular constant
+    r'/(?:arial|courier|times)(?:[ ,.-]|$)', r'(?-i:ON_PROPERTY)',
     # XML / schema namespaces
     r'w3\.org', r'xmlns', r'/1999/xhtml', r'/2000/svg',
     # Known Angular error string
@@ -275,10 +278,25 @@ HASH_ROUTE_PATTERNS = [
     r'["\'](/#/[^"\']+)["\']',
 ]
 
-LOW_VALUE_JS = [
-    'polyfill', 'polyfills', 'core-js', 'zone.js',
-    'es2015', 'es5', 'babel', 'tslib'
-]
+# Polyfill / language-runtime files, by path component. `main-es2015.js` is NOT one of them: Angular 8-12
+# names the application bundle itself that way.
+_LOW_VALUE_JS = re.compile(r'(?:^|/)(?:polyfills?|core-js|zone\.js(?=/)|zone\.min\.js|tslib|@babel|babel-(?:polyfill|runtime))(?=[/.@_-]|$)', re.I)
+
+
+_LONG_RUN = re.compile(r'(?<![\w$])([\w$]{60})[\w$]{240,}')
+
+
+def cut_long_runs(code):
+    """The code with every unbroken run of 300+ word characters cut to 60, for the text extractors.
+
+    Such a run is data (a word list, an encoded blob), not a name or a path. Patterns that begin with an identifier
+    take time quadratic in its length: the 470,000 character word list of zxcvbn used to hang a scan."""
+    return _LONG_RUN.sub(r'\1', code)
+
+
+def is_low_value_js(url: str) -> bool:
+    """True for polyfill / runtime files, which hold no application requests."""
+    return bool(_LOW_VALUE_JS.search(re.sub(r'^[a-z]+://[^/]*', '', url or '', flags=re.I).split('?')[0]))
 
 # ⭐ IMPROVEMENT 1: Common endpoints for forced probing
 COMMON_ENDPOINTS = [

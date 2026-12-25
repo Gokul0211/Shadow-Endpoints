@@ -50,7 +50,8 @@ class ValueFlowBridge(unittest.TestCase):
         an.run_extractor('value_flow', an.run_value_flow)
         e = entries(an)[('POST', '/api/orders')]
         self.assertEqual(e['parameters'], ['productId', 'qty'])
-        self.assertTrue(e['auth_required'])
+        self.assertTrue(e['auth_header_observed'])
+        self.assertIsNone(e['auth_required'])
         ev = [x for x in e['evidence'] if x['extractor'] == 'value_flow'][0]
         self.assertEqual(ev['type'], 'VALUEFLOW_SINK')
         self.assertEqual(ev['detail']['kind'], 'http')

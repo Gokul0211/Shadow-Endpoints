@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import time
 import urllib.parse
 
@@ -82,7 +83,7 @@ def phase1_discovery(session, target):
 
 
 def prepare_output_dirs(target):
-    """Create output/<domain>/{sourcemaps,backend} and wipe stale extracted sources."""
+    """Give each run a separate map workspace without deleting previous artifacts."""
     # ── domain-scoped output dirs ──────────────────────────────────────────
     _tgt_parsed  = urllib.parse.urlparse(target)
     domain_slug = re.sub(r'[^a-zA-Z0-9_\-]', '_', _tgt_parsed.netloc.lower()).strip('_')
@@ -92,13 +93,7 @@ def prepare_output_dirs(target):
     for _d in [_output_root, sourcemap_dir, backend_dir]:
         os.makedirs(_d, exist_ok=True)
 
-    # ⭐ FIX 1: Clean stale extracted files before new scan
-    # Prevents cross-contamination from prior runs on different targets.
-    _extracted_dir = os.path.join(sourcemap_dir, "extracted")
-    if os.path.isdir(_extracted_dir):
-        shutil.rmtree(_extracted_dir)
-        print(f"[CLEANUP] Removed stale extracted files from {_extracted_dir}")
-    os.makedirs(_extracted_dir, exist_ok=True)
+    sourcemap_dir = tempfile.mkdtemp(prefix='run-', dir=sourcemap_dir)
     return domain_slug, sourcemap_dir, backend_dir
 
 
@@ -505,6 +500,7 @@ def _write_report(args, static_endpoints, dynamic_endpoints, found_maps, interce
         analyzer.run_meta = recorder.build(args, _cfg)   # secrets are redacted there
         analyzer.run_meta['extractors'] = dict(sorted(analyzer.extractor_stats.items()))
         analyzer.run_meta['value_flow'] = analyzer.value_flow_stats
+        analyzer.run_meta['dropped_sightings'] = getattr(analyzer, 'rejected', {})       # rule -> count
         analyzer.run_meta['swallowed_errors'] = diagnostics.summary()   # survived errors, by module
 
     save_report(analyzer.endpoints, dynamic_endpoints, output_file,
@@ -588,6 +584,7 @@ def run_scan(args, target, session, cookies, auth_headers, rate_limiter, scan_ca
                                       workers=args.workers,
                                       fetch_timeout=args.timeout)
     analyzer.recorder = recorder
+    analyzer.allow_interactions = getattr(args, 'allow_interactions', False)
     # Relative references resolve against the page's <base href>, like a browser
     _base_m = re.search(r'<base\s[^>]*href=["\']([^"\']+)["\']', hunter.raw_html or '', re.I)
     if _base_m:
@@ -629,7 +626,7 @@ def run_scan(args, target, session, cookies, auth_headers, rate_limiter, scan_ca
             phase2_5_value_flow(analyzer)      # code first seen in the browser phase
 
     elapsed = time.time() - start_time
-    print(f"\n[TIME] Total scan time: {elapsed:.1f}s")
+    print(f"\n[TIME] Analysis before link promotion and export: {elapsed:.1f}s")
 
     # Persist cache so next run can resume
     if scan_cache:

@@ -185,6 +185,8 @@ class LiteralSweepMixin:
     def _extract_api_string_literals(self, code, source):
         """Quoted "/api/..." / "#/..." paths with an API indicator."""
         for m in re.finditer(r'["\']([/#][^\'"]{3,100}?)["\']', code):
+            if re.search(r'\b(?:routerLink\]?|to)=$', code[max(0, m.start() - 12):m.start()]):
+                continue                    # <a routerLink="/users">, <Link to="/users">: a page, not a request
             url = m.group(1)
             if self.has_api_pattern(url):
                 cls = self.classify(url)

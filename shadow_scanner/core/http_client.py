@@ -37,13 +37,14 @@ def mask_url(url):
     """URL with the values of secret-looking query parameters replaced by '***'."""
     try:
         p = urllib.parse.urlsplit(url)
-        if not p.query:
+        if not p.query and '@' not in p.netloc and not p.fragment:
             return url
         q = [(k, '***' if _SECRET_QUERY.search(k) else v)
              for k, v in urllib.parse.parse_qsl(p.query, keep_blank_values=True)]
-        return urllib.parse.urlunsplit((p.scheme, p.netloc, p.path, urllib.parse.urlencode(q), p.fragment))
+        return urllib.parse.urlunsplit((p.scheme, p.netloc.rsplit('@', 1)[-1], p.path,
+                                       urllib.parse.urlencode(q), ''))
     except Exception:
-        return url
+        return '<invalid-url>'
 
 
 class HttpClient:
@@ -112,37 +113,48 @@ class HttpClient:
 
     # -- requests ------------------------------------------------------------
     def _send(self, method, url, kwargs):
-        """One attempt. Credentials go only to first-party hosts: for any other host the request is made
-        without the session's Authorization/Cookie headers and without its cookie jar."""
+        """Use a clean session for cross-origin assets, without implicit .netrc credentials."""
         sc = self.scope
         if sc is not None and not sc.credentials_ok(url) and isinstance(self._session, requests.Session):
             sc.credentials_withheld += 1
+            for field in ('auth', 'cookies', 'cert'):
+                kwargs.pop(field, None)
             headers = sc.safe_headers(dict(self._session.headers))
             headers.update(sc.safe_headers(kwargs.pop('headers', None)))
-            return requests.request(method, url, headers=headers, **kwargs)
+            headers = {k: v for k, v in headers.items() if k.lower() in
+                       ('accept', 'accept-language', 'user-agent', 'content-type')}
+            with requests.Session() as isolated:
+                isolated.trust_env = False
+                return isolated.request(method, url, headers=headers, **kwargs)
         return getattr(self._session, method.lower())(url, **kwargs)
 
     def request(self, method, url, **kwargs):
+        # Do not let the underlying library follow unchecked or uncharged hops.
+        if self.scope is not None:
+            if urllib.parse.urlsplit(url).username is not None:
+                raise OutOfScope('Credentials embedded in URLs are not allowed')
+            kwargs['allow_redirects'] = False
         if self.verify is not None:
             kwargs['verify'] = self.verify
         if self.scope is not None and not self.scope.allows(url):
             self.scope.blocked += 1
             with self._lock:
                 self._by_phase.setdefault(self.phase, {'requests': 0, 'bytes': 0, 'errors': 0})
-            raise OutOfScope(f'{url} is outside the declared scope (--scope-strict)')
-        ph = self._charge()
+            raise OutOfScope(f'{mask_url(url)} is outside the declared scope (--scope-strict)')
         last_exc = None
-        for attempt in range(self.retries + 1):
+        retries = self.retries if method.upper() in ('GET', 'HEAD') else 0
+        for attempt in range(retries + 1):
+            ph = self._charge()
             self.rate_limiter.wait()
             t0 = time.time()
             try:
-                resp = self._send(method, url, kwargs)
+                resp = self._send(method, url, dict(kwargs))
             except BudgetExceeded:
                 raise
             except Exception as exc:
                 last_exc = exc
                 self._record(ph, method, url, None, 0, time.time() - t0, error=type(exc).__name__)
-                if isinstance(exc, requests.exceptions.Timeout) or attempt == self.retries:
+                if isinstance(exc, requests.exceptions.Timeout) or attempt == retries:
                     raise
                 continue
             status = getattr(resp, 'status_code', None)
@@ -150,7 +162,7 @@ class HttpClient:
                 self.rate_limiter.handle_response(status)
             size = len(getattr(resp, 'content', b'') or b'')
             self._record(ph, method, url, status, size, time.time() - t0)
-            if status in (429, 503) and attempt < self.retries:
+            if status in (429, 503) and attempt < retries:
                 continue
             return resp
         raise last_exc  # pragma: no cover

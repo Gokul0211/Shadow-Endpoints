@@ -43,6 +43,11 @@ class FrameworkPatternsMixin:
         #
         # tRPC endpoints are accessed as /api/trpc/procedureName
         # Nested routers become /api/trpc/namespace.procedureName
+        # each pattern below needs one of these words: most bundles have neither
+        has_procedure = re.search(r'procedure', code, re.IGNORECASE)
+        has_router = re.search(r'router\s*\(\s*\{', code, re.IGNORECASE)
+        if not has_procedure and not has_router:
+            return
         _trpc_base = '/api/trpc'
         # Try to find tRPC basePath if configured
         _trpc_base_m = re.search(
@@ -62,7 +67,7 @@ class FrameworkPatternsMixin:
             r'(query|mutation|subscription)\s*\(',
             re.IGNORECASE
         )
-        for m in _trpc_flat_re.finditer(code):
+        for m in _trpc_flat_re.finditer(code) if has_procedure else ():
             proc_name = m.group(1)
             proc_type = m.group(2).lower()
             http_method = 'GET' if proc_type == 'query' else 'POST'
@@ -81,7 +86,7 @@ class FrameworkPatternsMixin:
             r'(?:router|createRouter|createTRPCRouter)\s*\(\s*\{',
             re.IGNORECASE
         )
-        for ns_m in _trpc_nested_re.finditer(code):
+        for ns_m in _trpc_nested_re.finditer(code) if has_router else ():
             namespace = ns_m.group(1)
             # Extract the body by counting braces from the opening {
             brace_start = ns_m.end() - 1

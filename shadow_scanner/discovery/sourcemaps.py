@@ -2,6 +2,8 @@
 import hashlib
 import json
 import os
+from pathlib import Path, PureWindowsPath
+import ntpath
 import re
 import urllib.parse
 
@@ -21,7 +23,8 @@ class SourceMapEngine:
     def __init__(self, session, base_url, output_dir=None):
         self.session = session
         self.base_url = base_url.rstrip('/')
-        # Keep default as "sourcemaps" (original) — changing this loses cached .map files
+        self._downloaded = []
+        self._visited = set()
         self.output_dir = output_dir if output_dir else "sourcemaps"
         self.maps_dir = os.path.join(self.output_dir, "maps")
         self.extracted_dir = os.path.join(self.output_dir, "extracted")
@@ -96,7 +99,7 @@ class SourceMapEngine:
             except Exception as _exc:
                 diagnostics.swallowed(__name__, _exc)
 
-        return self.extracted_files, self.source_map_urls
+        return self.extracted_files, sorted(url for url, _ in self._downloaded)
 
     def _derive_passive_maps(self, js_files):
         """
@@ -292,7 +295,7 @@ class SourceMapEngine:
         downloaded = 0
 
         # De-duplicate URLs
-        unique_urls = list(set(self.source_map_urls))
+        unique_urls = sorted(set(self.source_map_urls))
         self.source_map_urls = unique_urls
 
         # Track which map_urls returned sub-app HTML instead of JSON
@@ -317,6 +320,9 @@ class SourceMapEngine:
                         )
                         continue
 
+                    data = json.loads(body)
+                    if not isinstance(data, dict) or not ('sources' in data or 'sections' in data):
+                        continue
                     # Generate filename from URL
                     filename = hashlib.md5(map_url.encode()).hexdigest() + '.js.map'
                     filepath = os.path.join(self.maps_dir, filename)
@@ -324,6 +330,7 @@ class SourceMapEngine:
                     with open(filepath, 'w', encoding='utf-8') as f:
                         f.write(resp.text)
 
+                    self._downloaded.append((map_url, filepath))
                     downloaded += 1
                     print(f"    ✓ {map_url.split('/')[-1]}")
             except Exception as _exc:
@@ -374,14 +381,14 @@ class SourceMapEngine:
 
     def _extract_all_maps(self):
         """Extract source code from all downloaded .map files"""
-        map_files = [f for f in os.listdir(self.maps_dir) if f.endswith('.js.map')]
-
-        for map_file in map_files:
-            map_path = os.path.join(self.maps_dir, map_file)
+        for _, map_path in self._downloaded:
             self._extract_single_map(map_path)
 
     def _extract_single_map(self, map_path):
         """Extract source code from a single .map file"""
+        if map_path in self._visited:
+            return
+        self._visited.add(map_path)
         try:
             with open(map_path, 'r', encoding='utf-8') as f:
                 source_map = json.load(f)
@@ -431,7 +438,11 @@ class SourceMapEngine:
                     continue
 
                 # Build output path
-                output_path = os.path.join(self.extracted_dir, clean_path)
+                root = Path(self.extracted_dir).resolve()
+                output_path = (root / Path(map_path).stem / str(i) / clean_path).resolve()
+                if not output_path.is_relative_to(root):
+                    continue
+                output_path = str(output_path)
 
                 # Create directories
                 os.makedirs(os.path.dirname(output_path), exist_ok=True)
@@ -480,10 +491,18 @@ class SourceMapEngine:
         Clean webpack:// paths and remove invalid characters.
         Returns None for paths we should skip.
         """
+        if not isinstance(source_path, str) or '\x00' in source_path:
+            return None
         # Remove webpack prefix
         clean = re.sub(r'^webpack:\/\/[^/]*\/', '', source_path)
         clean = re.sub(r'^webpack:\/\/\/', '', clean)
-        clean = clean.lstrip('/')
+        logical = PureWindowsPath(clean.split('?')[0])
+        if logical.anchor or '..' in logical.parts or any(
+                part.endswith((' ', '.')) or ':' in part or
+                (ntpath.isreserved(part) if hasattr(ntpath, 'isreserved') else PureWindowsPath(part).is_reserved())
+                for part in logical.parts):
+            return None
+        clean = logical.as_posix()
 
         # Skip node_modules - we don't care about dependencies
         if 'node_modules' in clean:
@@ -577,6 +596,8 @@ def run_sourcemap_harvest(session, target, js_files, analyzer, output_dir=None):
     Wrapper function to run source map harvesting and feed results
     into the existing analyzer pipeline. NON-INTRUSIVE.
     """
+    if not config.phase_enabled('1.5'):
+        return [], []
     engine = SourceMapEngine(session, target, output_dir=output_dir)
     extracted_files, found_maps = engine.harvest(js_files)
 
@@ -612,22 +633,6 @@ def run_sourcemap_harvest(session, target, js_files, analyzer, output_dir=None):
             getattr(existing, 'subapp_js_urls', []) +
             getattr(engine, 'subapp_js_urls', [])
         ))
-
-    # ── Fix 5: Fallback to cached extracted files ──
-    # If no files were extracted (e.g. source maps returned HTML),
-    # check the default 'sourcemaps/extracted/' directory for
-    # previously cached files from a prior successful run.
-    if not extracted_files and output_dir:
-        _default_extracted = os.path.join("sourcemaps", "extracted")
-        if os.path.isdir(_default_extracted):
-            _cached = []
-            for root, _dirs, files in os.walk(_default_extracted):
-                for fname in files:
-                    if fname.endswith(('.ts', '.tsx', '.jsx', '.js', '.mjs')):
-                        _cached.append(os.path.join(root, fname))
-            if _cached:
-                print(f"\n[SOURCEMAP] No new extractions — reusing {len(_cached)} cached file(s) from {_default_extracted}")
-                extracted_files = _cached
 
     if extracted_files:
         ts_registered = 0
@@ -728,7 +733,7 @@ def run_sourcemap_harvest(session, target, js_files, analyzer, output_dir=None):
                     getattr(_sub_engine, 'source_map_urls', [])
                 ))
             # Return sub-app JS URLs so they feed into chunk harvester too
-            found_maps = list(set((found_maps or []) + getattr(_sub_engine, 'source_map_urls', [])))
+            found_maps = sorted(set((found_maps or []) + _sub_maps))
             js_files.extend(new_subapp_js)
 
     return extracted_files, found_maps

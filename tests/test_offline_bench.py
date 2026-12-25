@@ -22,6 +22,12 @@ BENCH = offline_bench.bench_dir()
 
 @unittest.skipUnless(BENCH, 'SPABench not found (set SPABENCH_DIR)')
 class OfflineBench(unittest.TestCase):
+    def test_all_off_is_empty_even_with_maps(self):
+        from shadow_scanner.static.registry import extractor_names
+        for app in offline_bench.APPS:
+            rows, _ = offline_bench.run_static(app, disabled=extractor_names(), sourcemaps=True)
+            self.assertEqual(len(rows), 0, app)
+
     @classmethod
     def setUpClass(cls):
         with open(os.path.join(HERE, 'golden_offline.json'), encoding='utf-8') as f:

@@ -10,6 +10,7 @@ from shadow_scanner.config import PLAYWRIGHT_AVAILABLE, is_ignored_url
 from shadow_scanner.core.scoring import BayesianConfidenceScorer
 from shadow_scanner.reporting.excel import json_to_excel
 from shadow_scanner.core import diagnostics
+from shadow_scanner.core.http_client import mask_url
 
 
 def _extract_security_findings(results: list) -> list:
@@ -54,7 +55,7 @@ def _extract_security_findings(results: list) -> list:
         elif url.startswith(('ws://', 'wss://')):
             cat = 'websocket_endpoint'
         elif ep.get('classification') == 'GRAPHQL_API':
-            cat = 'graphql_exposed'
+            cat = 'graphql_reference'
 
         if cat:
             seen.add(url)
@@ -225,7 +226,8 @@ def _collect_security_findings(results, analyzer):
 
     base_security_findings = _extract_security_findings(results)
     for _h in security_headers:
-        if _h.get('severity') in ('HIGH', 'CRITICAL'):
+        if (_h.get('severity') in ('HIGH', 'CRITICAL') and
+                (_h['direction'] == 'server_read' or _h.get('secret_like_literal'))):
             base_security_findings.append({
                 'category':  'trusted_header' if _h['direction'] == 'server_read' else 'header_secret',
                 'header':    _h['name'],
@@ -246,7 +248,7 @@ def _build_report(target_url, results, dynamic, interceptor, summary, source_map
             "scanner":   "shadow_scanner (refactored)",
             "version":   "3.0.0-dev (Phase A)",
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "target":    target_url or "",
+            "target":    mask_url(target_url or ""),
             "total_endpoints": len(results),
             "capabilities": [
                 "static_ast_analysis", "angular_di_chain", "react_hooks",
@@ -260,17 +262,21 @@ def _build_report(target_url, results, dynamic, interceptor, summary, source_map
                 "bayesian_scoring", "endpoint_provenance_graph", "apq_persisted_queries",
             ],
             "dynamic_phase": {
-                "ran": PLAYWRIGHT_AVAILABLE,
-                "endpoints_found": len(dynamic),
+                "ran": bool(getattr(interceptor, 'navigation_attempts', 0)),
+                "navigation_attempts": getattr(interceptor, 'navigation_attempts', 0),
+                "raw_observations": len(dynamic),
+                "endpoints_found": sum('runtime' in r.get('origin', {}).get('evidence_kinds', [])
+                                       for r in results),
                 "skip_reason": getattr(interceptor, 'skip_reason', None) if interceptor else (
-                    'playwright_not_installed' if not PLAYWRIGHT_AVAILABLE else None
+                    'phase_disabled'
                 ),
-                "routes_visited": len(getattr(interceptor, 'seen_requests', set())) if interceptor else 0,
+                "routes_visited": len(getattr(interceptor, 'visited_routes', set())),
             },
             # ── Bayesian scorer configuration ─────────────────────────────
             "bayesian_scorer": {
                 "prior":          BayesianConfidenceScorer.PRIOR,
-                "tier_verified":  BayesianConfidenceScorer.TIER_VERIFIED,
+                "interpretation": "heuristic_ranking",
+                "tier_high":      BayesianConfidenceScorer.TIER_VERIFIED,
                 "tier_backend":   BayesianConfidenceScorer.TIER_BACKEND,
                 "tier_low_conf":  BayesianConfidenceScorer.TIER_LOW_CONF,
                 "n_signals":      len(BayesianConfidenceScorer.LR),
@@ -278,8 +284,7 @@ def _build_report(target_url, results, dynamic, interceptor, summary, source_map
         },
         "summary": dict(summary),
         # ── Statistical tier breakdown with Wilson 95% confidence intervals ──
-        # Wilson CIs are computed on the assumption that all output endpoints
-        # are true positives (no ground-truth labels available at scan time).
+        # Without independent labels only counts are reported.
         # To compute precision CIs against a ground-truth set, call:
         #   BayesianConfidenceScorer.tier_statistics(results, ground_truth_tps)
         # and merge the returned dict into this report after evaluation.
@@ -293,21 +298,21 @@ def _build_report(target_url, results, dynamic, interceptor, summary, source_map
         "security_headers": security_headers,
         # ── PROVENANCE SUMMARY — multi-source confirmed endpoints ─────────────
         "provenance_summary": {
-            # independent confirmation = evidence from 2+ provenance categories
-            "multi_source_confirmed": len([
+            # Different categories can originate in the same underlying call.
+            "multi_source_confirmed": len([  # legacy field name
                 r for r in results
                 if len(r.get('origin', {}).get('provenance', [])) > 1
             ]),
             "by_evidence_kind": {
                 k: len([r for r in results if k in r.get('origin', {}).get('evidence_kinds', [])])
-                for k in ('runtime', 'spec', 'probe', 'storage', 'static')
+                for k in ('runtime', 'attempt', 'spec', 'probe', 'storage', 'static', 'inferred')
             },
             "probe_only": len([r for r in results if r.get('probe_only')]),
             "runtime_verified": len([
-                r for r in results if r.get('classification') == 'VERIFIED_API'
+                r for r in results if 'runtime' in r.get('origin', {}).get('evidence_kinds', [])
             ]),
             "schema_discovered": len([
-                r for r in results if r.get('classification') in ('GRAPHQL_API', 'OPENAPI_ENDPOINT')
+                r for r in results if 'spec' in r.get('origin', {}).get('evidence_kinds', [])
             ]),
         },
         "external_links": ext_links.get_results() if ext_links else [],
@@ -336,7 +341,7 @@ def _print_scan_summary(report, results, summary, ext_links, json_path):
     print(f"  Backend API:              {summary['BACKEND_API']}")
     print(f"  Frontend Routes:          {summary['FRONTEND_ROUTE']}")
     print(f"  RPC Endpoints:            {summary['RPC_ENDPOINT']}")
-    print(f"  Verified Runtime:         {summary['VERIFIED_API']}")
+    print(f"  Browser-observed rows:    {report['provenance_summary']['runtime_verified']}")
     print(f"  Vendor/Artifacts:         {summary['LIBRARY_ARTIFACT'] + summary['NOISE_CANDIDATE']}")
     if summary.get('GRAPHQL_API', 0) > 0:
         print(f"  GraphQL Operations:       {summary['GRAPHQL_API']}")
@@ -392,7 +397,7 @@ def _print_scan_summary(report, results, summary, ext_links, json_path):
         print(f"\n  ⚠  Security-Relevant Findings: {len(sec)}")
         _cat_order = ['admin_panel', 'debug_endpoint', 'staging_url',
                       'internal_ip_address', 'auth_endpoint',
-                      'graphql_exposed', 'websocket_endpoint',
+                      'graphql_reference', 'websocket_endpoint',
                       'trusted_header', 'header_secret']
         for cat in _cat_order:
             if cat in _by_cat:
@@ -405,8 +410,8 @@ def _print_scan_summary(report, results, summary, ext_links, json_path):
     if shdr:
         print(f"\n  🔑 Security-Relevant HTTP Headers: {len(shdr)}")
         for h in shdr[:12]:
-            _dir = 'server-reads' if h['direction'] == 'server_read' else 'client-sets'
-            _leak = '  [HARDCODED VALUE]' if h.get('leaked_value') else ''
+            _dir = h['direction']
+            _leak = '  [SECRET-LIKE LITERAL REDACTED]' if h.get('secret_like_literal') else ''
             print(f"    [{h['severity']}] {h['name']} ({_dir}, {h['category']}){_leak}")
         if len(shdr) > 12:
             print(f"      ... and {len(shdr)-12} more")
@@ -482,6 +487,12 @@ def _print_sourcemap_summary(sourcemap_engine):
                         print(f"    → {p}")
 
 
+def final_rows(analyzer, static=()):
+    """The same final filter and stable ordering for the report and offline evaluation."""
+    return sorted(_filter_endpoints(_materialize(analyzer, static)),
+                  key=lambda x: (-x.get('confidence_score', 0), x.get('endpoint', ''), x.get('method', '')))
+
+
 def save_report(static, dynamic, filename="results.json", source_maps=None, interceptor=None, ext_links=None, backend_findings=None, target_url=None, sourcemap_engine=None, analyzer=None):
     print("\n[PHASE 4] Generating Report with Confidence Tiering")
 
@@ -490,13 +501,7 @@ def save_report(static, dynamic, filename="results.json", source_maps=None, inte
     save_report._last_json_path  = json_path
     save_report._last_excel_path = excel_path
 
-    entries = _materialize(analyzer, static)
-    filtered_results = _filter_endpoints(entries)
-
-    # Stable order: score, then URL, then method (ties no longer depend on
-    # insertion order - S14)
-    results = sorted(filtered_results,
-                     key=lambda x: (-x.get('confidence_score', 0), x.get('endpoint', ''), x.get('method', '')))
+    results = final_rows(analyzer, static)
 
     # Group by Category for Summary
     summary = defaultdict(int)

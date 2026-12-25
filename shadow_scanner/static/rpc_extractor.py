@@ -46,7 +46,7 @@ class EnhancedRPCExtractor:
                     })
 
         # Pattern 1: Object property with concatenation (key: var + "endpoint")
-        pattern1 = re.compile(r'(\w+)\s*:\s*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']')
+        pattern1 = re.compile(r'(?<!\w)(\w+)\s*:\s*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']')
         for match in pattern1.finditer(code):
             key = match.group(1)
             var_name = match.group(2)
@@ -74,7 +74,7 @@ class EnhancedRPCExtractor:
                     })
 
         # Pattern 2: Variable assignment with concatenation (url = base + "path")
-        pattern2 = re.compile(r'(?:var|let|const)?\s*(\w+)\s*=\s*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']')
+        pattern2 = re.compile(r'(?:var|let|const)?\s*(?<!\w)(\w+)\s*=\s*([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']')
         for match in pattern2.finditer(code):
             base_var = match.group(2)
             suffix = match.group(3)
@@ -152,7 +152,7 @@ class EnhancedRPCExtractor:
                     })
 
         # Pattern 5: Chained concatenation
-        pattern5 = re.compile(r'([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']\s*\+\s*["\']([^"\']+)["\']')
+        pattern5 = re.compile(r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$.]*)\s*\+\s*["\']([^"\']+)["\']\s*\+\s*["\']([^"\']+)["\']')
         for match in pattern5.finditer(code):
             var_name = match.group(1)
             part1 = match.group(2)

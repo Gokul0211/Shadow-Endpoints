@@ -4,6 +4,8 @@
 //   SDL text        type Query { getUser(id: ID!): User }   (string and template literals)
 // The operation's URL is the GraphQL endpoint (chosen by the caller) plus "#name".
 
+import * as t from '@babel/types';
+
 const TYPES = new Set(['Query', 'Mutation', 'Subscription']);
 const NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const SDL_HINT = /\btype\s+(Query|Mutation|Subscription)\b/;
@@ -39,38 +41,32 @@ export function graphqlOperations(units, sinks) {
 
   for (const unit of units) {
     if (!unit.program) continue;
-    unit.program.traverse({
-      ObjectProperty(p) {
-        const k = p.node.computed ? null : (p.node.key.name ?? p.node.key.value);
-        if (!TYPES.has(k) || !p.get('value').isObjectExpression()) return;
-        for (const m of p.get('value.properties')) {
-          if (m.isSpreadElement()) continue;
-          const name = m.node.computed ? null : (m.node.key.name ?? m.node.key.value);
-          const isOp = m.isObjectMethod() ||
-            (m.isObjectProperty() && (m.get('value').isFunction() || m.get('value').isObjectExpression()));
-          if (name && isOp) add(unit, m.node, k, name);
+    // plain nodes, not paths: this visits every file in full
+    t.traverseFast(unit.program.node, (n) => {
+      if (n.type === 'ObjectProperty') {
+        const k = n.computed ? null : (n.key.name ?? n.key.value);
+        if (!TYPES.has(k) || n.value.type !== 'ObjectExpression') return;
+        for (const m of n.value.properties) {
+          if (m.type === 'SpreadElement') continue;
+          const name = m.computed ? null : (m.key.name ?? m.key.value);
+          const isOp = m.type === 'ObjectMethod' || t.isFunction(m.value) || m.value.type === 'ObjectExpression';
+          if (name && isOp) add(unit, m, k, name);
         }
-      },
-      ClassMethod(p) {
-        for (const d of p.node.decorators || []) {
+      } else if (n.type === 'ClassMethod') {
+        for (const d of n.decorators || []) {
           const e = d.expression;
           const callee = e.type === 'CallExpression' ? e.callee : e;
-          if (callee.type !== 'Identifier' || !TYPES.has(callee.name) || p.node.key.type !== 'Identifier') continue;
-          let name = p.node.key.name;
+          if (callee.type !== 'Identifier' || !TYPES.has(callee.name) || n.key.type !== 'Identifier') continue;
+          let name = n.key.name;
           if (e.type === 'CallExpression') {
             const opts = e.arguments.find((a) => a.type === 'ObjectExpression');
             const nm = opts?.properties.find((q) => q.key && q.key.name === 'name');
             if (nm && nm.value.type === 'StringLiteral') name = nm.value.value;
           }
-          add(unit, p.node, callee.name, name);
+          add(unit, n, callee.name, name);
         }
-      },
-      StringLiteral(p) {
-        sdl(unit, p.node, p.node.value);
-      },
-      TemplateLiteral(p) {
-        if (p.node.expressions.length === 0) sdl(unit, p.node, p.node.quasis.map((q) => q.value.cooked ?? q.value.raw).join(''));
-      },
+      } else if (n.type === 'StringLiteral') sdl(unit, n, n.value);
+      else if (n.type === 'TemplateLiteral' && !n.expressions.length) sdl(unit, n, n.quasis.map((q) => q.value.cooked ?? q.value.raw).join(''));
     });
   }
 }

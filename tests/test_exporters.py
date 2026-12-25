@@ -41,6 +41,14 @@ class Export(unittest.TestCase):
         self.assertNotIn('GET /low', names)
         self.assertEqual({f['name'] for f in col['item']}, {'http://app.test', 'http://api.test'})
 
+    def test_a_guessed_verb_is_marked(self):
+        report = {'endpoints': [{'endpoint': 'http://app.test/a', 'method': 'GET', 'method_inferred': True},
+                                {'endpoint': 'http://app.test/b', 'method': 'GET'}]}
+        names = [i['name'] for f in to_postman(report)['item'] for i in f['item']]
+        self.assertEqual(names, ['GET /a (method inferred)', 'GET /b'])
+        paths = to_openapi(report)['paths']
+        self.assertEqual([paths[p]['get']['x-method-inferred'] for p in ('/a', '/b')], [True, False])
+
 
 if __name__ == '__main__':
     unittest.main()

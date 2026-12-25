@@ -29,6 +29,7 @@ class EndpointProvenanceGraph:
     # Credibility weights per provenance category
     WEIGHTS = {
         'RUNTIME':   1.0,
+        'ATTEMPT':   0.5,
         'SCHEMA':    0.95,
         'CONFIG':    0.85,
         'SOURCEMAP': 0.80,
@@ -40,7 +41,7 @@ class EndpointProvenanceGraph:
     }
 
     _KIND_TO_CATEGORY = {'runtime': 'RUNTIME', 'spec': 'SCHEMA', 'probe': 'PROBE', 'storage': 'STORAGE',
-                         'inferred': 'INFERRED'}
+                         'inferred': 'INFERRED', 'attempt': 'ATTEMPT'}
     _CONFIG_TYPES = frozenset({'JSON_CONFIG', 'ENVIRONMENT_URL', 'ENV_VAR_CONCAT'})
     _MAP_SOURCE_EXT = ('.ts', '.tsx', '.jsx', '.vue', '.svelte', '.mts', '.cts')
 

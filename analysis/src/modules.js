@@ -2,6 +2,8 @@
 // builds each module's export table, and recognises webpack module tables
 // (so a bundle is analysed as separate modules, not as one blob).
 
+import { isFunction, traverseFast } from '@babel/types';
+
 const EXTS = ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.mts', '.cts'];
 
 function dirname(p) {
@@ -35,8 +37,13 @@ export class Modules {
     for (const u of units) this.byNorm.set(u.norm, u);
     this.tables = []; // {unit, container, entries: Map(key -> fnPath)}
     this.fnTable = new Map(); // fn node -> {table, key}
+    this.byProgram = new Map(units.filter((u) => u.program).map((u) => [u.program.node, u]));
     this.exportsCache = new Map();
     this.resolveCache = new Map();
+  }
+
+  unitOf(path) {
+    return this.byProgram.get(path.scope.getProgramParent().path.node);
   }
 
   // ---- specifier resolution ------------------------------------------------
@@ -147,46 +154,34 @@ export class Modules {
     const params = fn.node.params;
     if (params.length < 2 || params.length > 3) return false;
     let hit = false;
-    fn.traverse({
-      Function(p) {
-        if (p.node !== fn.node) p.skip();
-      },
-      AssignmentExpression(p) {
-        const l = p.node.left;
-        if (l.type === 'MemberExpression' && l.object.type === 'Identifier' &&
-            params.some((q) => q.type === 'Identifier' && q.name === l.object.name)) hit = true;
-        if (l.type === 'MemberExpression' && l.object.type === 'Identifier' && l.object.name === 'module') hit = true;
-      },
-      CallExpression(p) {
-        const c = p.node.callee;
-        if (params[2]?.type === 'Identifier' && c.type === 'Identifier' && c.name === params[2].name) hit = true;
-      },
+    traverseFast(fn.node, (n) => {
+      if (isFunction(n) && n !== fn.node) return traverseFast.skip;
+      if (n.type === 'AssignmentExpression' && n.left.type === 'MemberExpression' && n.left.object.type === 'Identifier') {
+        const name = n.left.object.name;
+        hit = name === 'module' || params.some((q) => q.type === 'Identifier' && q.name === name);
+      } else if (n.type === 'CallExpression') {
+        hit = params[2]?.type === 'Identifier' && n.callee.type === 'Identifier' && n.callee.name === params[2].name;
+      }
+      return hit ? traverseFast.stop : undefined;
     });
     return hit;
   }
 
   // `require(n)` inside a module function: returns the target module fn path, or null
-  webpackTarget(callPath, binding) {
+  webpackTarget(callPath, binding, arg = callPath.node.arguments[0]) {
     // binding: the callee's binding; it must be the 3rd parameter of a module function
     const p = binding?.path;
     if (!p || p.listKey !== 'params' || p.key !== 2) return null;
     const info = this.fnTable.get(p.parentPath.node);
     if (!info) return null;
-    const arg = callPath.node.arguments[0];
     const k = keyOf(arg);
     if (k === null) return null;
     const own = info.table.entries.get(String(k));
     if (own) return own;
-    // other chunk: unique key across all tables
-    let found = null;
-    for (const t of this.tables) {
-      const e = t.entries.get(String(k));
-      if (e) {
-        if (found) return null;
-        found = e;
-      }
-    }
-    return found;
+    // other chunk: any copy, when all of them belong to one build; ids mean nothing across builds
+    const copies = this.tables.filter((t) => t.entries.has(String(k)));
+    const builds = new Set(copies.map((t) => (t.unit.code.match(/webpack(?:Chunk|Jsonp)[\w$]*/) ?? [t])[0]));
+    return builds.size === 1 ? copies[0].entries.get(String(k)) : null;
   }
 
   // ---- export tables ------------------------------------------------------
@@ -261,7 +256,7 @@ export class Modules {
     const [modName, expName, reqName] = [params[0], params[1], params[2]];
     const isParam = (id, name, path) => id.type === 'Identifier' && id.name === name &&
       path.scope.getBinding(name) === fnPath.scope.getBinding(name);
-    fnPath.traverse({
+    const visit = {
       AssignmentExpression(p) {
         const l = p.node.left;
         if (l.type !== 'MemberExpression' || p.node.operator !== '=') return;
@@ -299,7 +294,8 @@ export class Modules {
           }
         }
       },
-    });
+    };
+    for (const p of this.unitOf(fnPath).within(fnPath.node)) visit[p.node.type](p);
     return ex;
   }
 }

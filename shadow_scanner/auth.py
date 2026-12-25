@@ -8,6 +8,7 @@ from bs4 import BeautifulSoup
 
 from shadow_scanner.config import PLAYWRIGHT_AVAILABLE
 from shadow_scanner.core import diagnostics
+from shadow_scanner.core.scope import origin
 # ==============================================================================
 # AUTH ENGINE — Login automation + token extraction
 # ==============================================================================
@@ -79,11 +80,13 @@ class AuthEngine:
         - Extracts Bearer / API tokens from the JSON or HTML response.
         Returns True if login appears successful.
         """
-        print(f"\n[AUTH] Form-based login → {login_url}")
+        if not origin(login_url) or origin(login_url) != origin(self.target_url):
+            raise ValueError('Automated login requires the exact target origin')
+        print("\n[AUTH] Form-based login")
 
         # 1. GET the login page to harvest CSRF / field names
         try:
-            get_resp = self.session.get(login_url, timeout=15, verify=False)
+            get_resp = self.session.get(login_url, timeout=15, verify=True)
         except Exception as e:
             print(f"[AUTH] ✗ Could not fetch login page: {e}")
             return False
@@ -99,7 +102,7 @@ class AuthEngine:
 
         print(f"[AUTH]   Field names  → user: '{username_field}', pass: '{password_field}'")
         if csrf_value:
-            print(f"[AUTH]   CSRF token   → found ({csrf_value[:12]}…)")
+            print('[AUTH]   CSRF token found')
 
         # 2. Build POST payload
         payload = {username_field: username, password_field: password}
@@ -119,14 +122,14 @@ class AuthEngine:
         try:
             post_resp = self.session.post(
                 login_url, data=payload,
-                allow_redirects=True, timeout=15, verify=False
+                allow_redirects=False, timeout=15, verify=True
             )
         except Exception as e:
             print(f"[AUTH] ✗ POST failed: {e}")
             return False
 
         # 4. Evaluate success
-        success = self._evaluate_login_response(post_resp, username)
+        success = not post_resp.is_redirect and self._evaluate_login_response(post_resp, username)
         if success:
             self._harvest_tokens_from_response(post_resp)
             self._sync_session_cookies()
@@ -134,34 +137,6 @@ class AuthEngine:
         else:
             print(f"[AUTH] ✗ Login may have failed (status {post_resp.status_code})")
             print("[AUTH]   Hint: try --browser-login for JS-rendered login pages")
-
-        # FIX RC9: 405 means POST was sent to a static file server (SPA route).
-        # Auto-construct API backend candidates and retry.
-        if not success and post_resp.status_code == 405:
-            print("[AUTH]   405 detected — frontend SPA route, not an API endpoint.")
-            api_login_candidates = [
-                login_url.replace('/login', '/api/auth/login'),
-                login_url.replace('/login', '/api/login'),
-                login_url.replace('/login', '/auth/login'),
-            ]
-            for candidate in api_login_candidates:
-                if candidate == login_url:
-                    continue
-                print(f"[AUTH]   Trying: {candidate}")
-                try:
-                    retry_resp = self.session.post(
-                        candidate, data=payload,
-                        allow_redirects=True, timeout=15, verify=False
-                    )
-                    if self._evaluate_login_response(retry_resp, username):
-                        print(f"[AUTH] ✓ Login successful via: {candidate}")
-                        self._harvest_tokens_from_response(retry_resp)
-                        self._sync_session_cookies()
-                        success = True
-                        break
-                    print(f"[AUTH]   {candidate} → {retry_resp.status_code}")
-                except Exception as e:
-                    print(f"[AUTH]   {candidate} → error: {e}")
 
         self._auth_ok = success
         return success
@@ -180,18 +155,28 @@ class AuthEngine:
             print("[AUTH]   Install: pip install playwright && python -m playwright install chromium")
             return False
 
-        print(f"\n[AUTH] Browser-based login → {login_url}")
+        print("\n[AUTH] Browser-based login")
 
         try:
             from playwright.sync_api import sync_playwright
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
-                context = browser.new_context(ignore_https_errors=True)
+                target_origin = origin(self.target_url)
+                if not target_origin or origin(login_url) != target_origin:
+                    raise ValueError('Automated login requires the exact target origin')
+                context = browser.new_context(ignore_https_errors=False, service_workers='block')
+                def guard_login(route):
+                    if origin(route.request.url) != target_origin or not self.session.note_browser_request():
+                        route.abort()
+                        return
+                    route.continue_()
+                context.route('**/*', guard_login)
                 page    = context.new_page()
 
                 # Navigate to login page and wait for it to settle
                 page.goto(login_url, wait_until='networkidle', timeout=20000)
-                print(f"[AUTH]   Page loaded: {page.url}")
+                if origin(page.url) != target_origin:
+                    raise ValueError('Login navigation left the target origin')
 
                 # ── Detect & fill username ──────────────────────────────
                 user_sel = self._browser_detect_field(page, self._USER_FIELDS, username_field)
@@ -241,27 +226,34 @@ class AuthEngine:
                     diagnostics.swallowed(__name__, _exc)
 
                 # ── MFA / TOTP handling ─────────────────────────────────
+                if origin(page.url) != target_origin:
+                    raise ValueError('Login navigation left the target origin')
                 if mfa_secret:
                     self._handle_mfa(page, mfa_secret)
 
                 # ── Check success ───────────────────────────────────────
                 current_url = page.url
                 page_text   = page.content()
-                success     = self._evaluate_browser_login(current_url, page_text, login_url)
+                success = (origin(current_url) == target_origin and
+                           self._evaluate_browser_login(current_url, page_text, login_url))
 
                 if success:
-                    print(f"[AUTH] ✓ Browser login successful → {current_url}")
+                    print("[AUTH] Browser login appeared successful")
                 else:
-                    print(f"[AUTH] ✗ Login may have failed → {current_url}")
+                    browser.close()
+                    return False
 
                 # ── Harvest tokens from page globals / localStorage ─────
                 self._harvest_tokens_from_browser(page)
 
                 # ── Sync browser cookies → requests.Session ────────────
-                browser_cookies = context.cookies()
+                browser_cookies = context.cookies([self.target_url])
                 for c in browser_cookies:
-                    self.cookies[c['name']] = c['value']
-                self._sync_session_cookies()
+                    self.session.cookies.set(c['name'], c['value'], domain=c['domain'],
+                                             path=c['path'], secure=c.get('secure', False))
+                    # Only root cookies can be represented by the legacy browser handoff.
+                    if c['path'] == '/' and (not c.get('secure') or target_origin[0] == 'https'):
+                        self.cookies[c['name']] = c['value']
                 print(f"[AUTH]   Synced {len(browser_cookies)} cookies to requests session")
 
                 browser.close()

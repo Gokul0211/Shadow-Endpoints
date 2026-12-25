@@ -25,7 +25,7 @@ class EnhancedVariableResolver:
         self.pattern4 = re.compile(r'this\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*["\']([^"\']{2,100}?)["\']')
         self.pattern5 = re.compile(r'\b([a-zA-Z_$][a-zA-Z0-9_$]{2,})\s*=\s*["\']([^"\']{2,100}?)["\']')
         self.pattern6 = re.compile(r'\b([a-z]{1,2})\s*=\s*["\']([^"\']{5,100}?)["\']')
-        self.pattern7 = re.compile(r'(\w+)\s*:\s*["\']([^"\']{3,100}?)["\']')
+        self.pattern7 = re.compile(r'(?<!\w)(\w+)\s*:\s*["\']([^"\']{3,100}?)["\']')
         self.pattern8 = re.compile(r'["\']([/][^"\']{3,100}?)["\']\s*(?:,|])')
 
     def extract_all_variables(self, code, filename):
@@ -202,8 +202,9 @@ class EnhancedVariableResolver:
 
     def _extract_method_definitions(self, code, filename):
         """Extract method definitions and their return values"""
+        # (?<![a-zA-Z_$]): an identifier is tried once, from its first letter, not again from each letter
         # Pattern 1: methodName(){return "value"} - Made more flexible to handle nested braces
-        pattern1 = re.compile(r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return\s+["\']([^"\']+)["\']', re.DOTALL)
+        pattern1 = re.compile(r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return\s+["\']([^"\']+)["\']', re.DOTALL)
         for match in pattern1.finditer(code):
             method_name = match.group(1)
             return_value = match.group(2)
@@ -212,7 +213,7 @@ class EnhancedVariableResolver:
                 self.methods[f"this.{method_name}"] = return_value
 
         # Pattern 2: methodName(){return condition ? "val1" : "val2"}
-        pattern2 = re.compile(r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return[^}]+\?[^:]+:(?:[^}]|\{[^}]*\})*["\']([^"\']+)["\']', re.DOTALL)
+        pattern2 = re.compile(r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return[^}]+\?[^:]+:(?:[^}]|\{[^}]*\})*["\']([^"\']+)["\']', re.DOTALL)
         for match in pattern2.finditer(code):
             method_name = match.group(1)
             # Extract all string literals from the ternary
@@ -225,8 +226,8 @@ class EnhancedVariableResolver:
                     break
 
         # Pattern 3: methodName(){...return location.origin + "/api"}
-        pattern3 = re.compile(r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return\s+location\.origin\s*\+\s*["\']([^"\']+)["\']', re.DOTALL)
-        for match in pattern3.finditer(code):
+        pattern3 = re.compile(r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)\s*\{(?:[^{}]|\{[^}]*\})*return\s+location\.origin\s*\+\s*["\']([^"\']+)["\']', re.DOTALL)
+        for match in pattern3.finditer(code) if 'location.origin' in code else ():
             method_name = match.group(1)
             suffix = match.group(2)
             # Store as a pattern that needs base URL resolution
@@ -236,7 +237,7 @@ class EnhancedVariableResolver:
         # FIX RC3-2: Pattern 5 — register methods that return this.obj.prop
         # [^{]* handles TypeScript return type annotations like `: string {`
         pattern5 = re.compile(
-            r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)[^{]*\{'
+            r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)[^{]*\{'
             r'[^}]*return\s+this\.([a-zA-Z_$][a-zA-Z0-9_$]*)\.([a-zA-Z_$][a-zA-Z0-9_$]*)',
             re.DOTALL
         )
@@ -292,7 +293,7 @@ class EnhancedVariableResolver:
             re.IGNORECASE
         )
         _primary_env_url = None
-        for match in _all_env_pattern.finditer(code):
+        for match in _all_env_pattern.finditer(code) if re.search(r'(?:url|endpoint)\s*:\s*["\']', code, re.IGNORECASE) else ():
             key_name = match.group(1)
             url = match.group(2)
             if self._is_url_like(url):
@@ -318,7 +319,7 @@ class EnhancedVariableResolver:
         # returned property was registered (multi-file / multi-threaded ordering).
         # [^{]* handles TypeScript return type annotations like `: string {`
         pattern5b = re.compile(
-            r'([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)[^{]*\{'
+            r'(?<![a-zA-Z_$])([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(\s*\)[^{]*\{'
             r'[^}]*return\s+this\.([a-zA-Z_$][a-zA-Z0-9_$]*)\.([a-zA-Z_$][a-zA-Z0-9_$]*)',
             re.DOTALL
         )

@@ -12,7 +12,7 @@ The class itself only holds state and the two orchestrators:
 Each technique lives in a mixin under static/stages/.
 """
 from shadow_scanner import config
-from shadow_scanner.config import LOW_VALUE_JS, logger
+from shadow_scanner.config import cut_long_runs, is_low_value_js, logger
 from shadow_scanner.core.provenance import EndpointProvenanceGraph
 from shadow_scanner.core.rate_limiter import RateLimiter
 from shadow_scanner.core.scan_cache import ScanCache
@@ -137,10 +137,11 @@ class EnhancedStaticAnalyzer(
     # ── Per-file extraction pipeline ─────────────────────────────────────
     def analyze_code(self, code, source):
         """Analyze JavaScript code for endpoints (every technique, fixed order)."""
-        if any(x in source.lower() for x in LOW_VALUE_JS):
+        if is_low_value_js(source):
             return
         if '::' not in source:                 # webpack module bodies are slices of a bundle already kept
             self.code_corpus.setdefault(source, code)
+        code = cut_long_runs(code)
 
         # ── Security-relevant HTTP header mining ──────────────────────────────
         # Runs on the RAW code (before comment stripping) so we catch both the
@@ -207,7 +208,8 @@ class EnhancedStaticAnalyzer(
             ast_endpoints = ast_layer.extract(code, source)
 
             for ep in ast_endpoints:
-                url = ep.get('endpoint')
+                # full URL, like every other extractor: `/x` and `http://host/x` are one endpoint
+                url = self.normalizer.normalize(ep.get('endpoint'))
                 method = ep.get('method', 'GET')
                 # Base confidence 95 + bonus
                 bonus = ep.get('confidence_bonus', 0)
@@ -245,11 +247,16 @@ class EnhancedStaticAnalyzer(
         as-is (no "_DYNAMIC" suffix; see core/evidence.py).
         """
         filename = source.split('/')[-1] if '/' in source else source
+        text = cut_long_runs(code)
 
         # Extract variables and methods from this new code
-        self.resolver.extract_all_variables(code, filename)
+        self.resolver.extract_all_variables(text, filename)
 
         # Extract RPC patterns
+        self.run_extractor('rpc_patterns', self._record_late_rpc, text, filename)
+        self.analyze_code(code, source)
+
+    def _record_late_rpc(self, code, filename):
         rpc_endpoints = self.rpc_extractor.extract_rpc_patterns(code, filename)
         for ep in rpc_endpoints:
             full_url = self.normalizer.normalize(ep['endpoint'])
@@ -262,6 +269,3 @@ class EnhancedStaticAnalyzer(
                 ep['classification'],
                 ep['confidence']
             )
-
-        # Run standard code analysis
-        self.analyze_code(code, source)

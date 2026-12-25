@@ -1,4 +1,5 @@
 """Endpoint validation, Bayesian scoring and de-duplicated storage."""
+import json
 import re
 import urllib.parse
 
@@ -13,6 +14,7 @@ from shadow_scanner.config import (
     logger,
 )
 from shadow_scanner.core.evidence import evidence_kind
+from shadow_scanner.core.http_client import mask_url
 from shadow_scanner.core.scoring import BayesianConfidenceScorer, EndpointClassifier, LibraryFingerprint
 from shadow_scanner.static.ts_params import TypeScriptParameterExtractor
 from shadow_scanner.core import diagnostics
@@ -53,10 +55,20 @@ class EndpointStoreMixin:
     HTTP_METHODS = frozenset({'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS',
                               'WS', 'GRAPHQL'})
 
+    def _reject(self, reason, url, type, source):
+        """Count a dropped sighting, so a missing endpoint can be traced to the rule that dropped it."""
+        by_rule = self.__dict__.setdefault('rejected', {})
+        by_rule[reason] = by_rule.get(reason, 0) + 1
+        self._last_rejection = reason
+        logger.debug(f"[store] dropped ({reason}) {type} {url!r} from {source}")
+
     def _passes_client_code_filters(self, url):
         """Heuristic filters for strings recovered from CLIENT CODE. Returns the
         (possibly cleaned) URL, or None to drop it. Runtime, spec and probe
-        evidence never goes through these - it was observed or declared."""
+        evidence never goes through these - it was observed or declared. Neither
+        does the URL of a call to a known HTTP client: these rules guess from its
+        spelling whether a string is a request (/login may be a page), and there
+        the call itself has answered that."""
         try:
             parsed_check = urllib.parse.urlparse(url)
             path_check = parsed_check.path if parsed_check.path else ''
@@ -153,23 +165,32 @@ class EndpointStoreMixin:
         evidence_extra: extra keys stored on this evidence item (e.g. the value-flow
         sink details), reported under evidence[].detail."""
         if EndpointClassifier.is_hard_garbage(url):
+            self._reject('unresolved_or_markup', url, type, source)
             return
         kind = evidence_kind(type)
-        if kind in ('static', 'storage'):
+        original = url
+        known_call = type == 'VALUEFLOW_SINK' and ((evidence_extra or {}).get('detail') or {}).get('known')
+        if kind in ('static', 'storage') and not known_call:
             url = self._passes_client_code_filters(url)
         else:
             url = self._clean_url(url)
         if not url:
+            self._reject('spelling', original, type, source)
             return
         url_normalized = url.rstrip('/')
         try:
             if urllib.parse.urlparse(url_normalized).path and not urllib.parse.urlparse(url_normalized).path.strip('/'):
+                self._reject('no_path', url, type, source)
                 return
         except Exception as exc:
             logger.debug(f"[store] {exc}")
 
-        method = (method or 'GET').upper()
+        method = (method or '').upper()
         method_unknown = method not in self.HTTP_METHODS     # e.g. .request(...) -> "REQUEST"
+        if method_unknown and kind == 'runtime':
+            # A missing verb cannot verify a guessed GET.
+            self._reject('runtime_without_method', url, type, source)
+            return
         if method_unknown:
             method = 'GET'
         source_str = source if isinstance(source, str) else str(source)[:80]
@@ -178,13 +199,16 @@ class EndpointStoreMixin:
         # Each sighting must stand on its own: a sighting the scorer rejects
         # outright (vendor noise, garbage) is not evidence.
         single = BayesianConfidenceScorer.score(url, type, is_vendor, source=source_str, method=method)
-        if single is None:
+        if single is None or (single[1] == 'NOISE_CANDIDATE' and single[0] < 30 and kind == 'static'):
+            self._reject('low_score', url, type, source)
             return
         s_score, s_cat, s_tags = single
-        if s_cat == 'NOISE_CANDIDATE' and s_score < 30 and kind == 'static':
-            return
 
+        if s_cat in ('LIBRARY_ARTIFACT', 'NOISE_CANDIDATE', 'EXTERNAL_REFERENCE'):
+            classification = s_cat
         ev = {
+            'classification': classification,
+            'url':             mask_url(url),      # as seen here: the record merges /x and /x/
             'type':            type,
             'kind':            kind,
             'source':          source_str,
@@ -219,10 +243,8 @@ class EndpointStoreMixin:
                 for k, v in extra_fields.items():
                     entry.setdefault(k, v)
             self._refresh_entry(entry)
-            return
+            return True
 
-        if s_cat in ('LIBRARY_ARTIFACT', 'NOISE_CANDIDATE', 'EXTERNAL_REFERENCE'):
-            classification = s_cat
         entry = {
             "endpoint":         url,
             "method":           method,
@@ -247,6 +269,7 @@ class EndpointStoreMixin:
         index[url_normalized] = entry
         self.endpoints.append(entry)
         self._refresh_entry(entry)
+        return True
 
     # ── scoring from all evidence ────────────────────────────────────────────
     def _refresh_entry(self, entry):
@@ -283,12 +306,14 @@ class EndpointStoreMixin:
             entry['method_inferred'] = True
 
         # Strongest single piece of evidence, raised by independent confirmation.
-        best = max(evs, key=lambda e: (e['score'], e['type'] or ''))
+        def rank(ev):
+            return (ev['score'], ev['type'] or '', ev['source'], ev['classification'] or '')
+        best = max(evs, key=rank)
         all_vendor = all(e['vendor'] for e in evs)
         if 'runtime' in kinds:
             score, tags = 100, ['verified_dynamic']
             rt = [e for e in evs if e['kind'] == 'runtime']
-            best = max(rt, key=lambda e: (e['score'], e['type'] or ''))
+            best = max(rt, key=rank)
         else:
             extra = ['multi_source'] if len(cats) >= 2 else []
             res = BayesianConfidenceScorer.score(url, best['type'], all_vendor, source=best['source'],
@@ -297,8 +322,8 @@ class EndpointStoreMixin:
                 score, tags = best['score'], []
             else:
                 score, _, tags = res
-            if len(cats) >= 2:
-                score = min(100, score + min(30, (len(cats) - 1) * 10))
+        entry['classification'] = best['classification']
+        entry['score_band'] = BayesianConfidenceScorer.score_band(score)
         entry['confidence_score'] = score
         entry['tags'] = tags
         entry['type'] = best['type']
@@ -317,11 +342,8 @@ class EndpointStoreMixin:
             # VERIFIED_API means "seen in browser traffic" - nothing else may claim it
             entry['classification'] = 'BACKEND_API'
         entry['probe_only'] = kinds == ['probe']
-        # an Authorization-style header set at a sink is evidence that the endpoint is authenticated;
-        # the absence of one is not evidence of the opposite, so the field stays None
-        if any((ev.get('detail') or {}).get('auth') for ev in evs):
-            entry['auth_required'] = True
-            entry['auth_method'] = 'authorization_header'
+        # A client header cannot establish the server's policy or auth scheme.
+        entry['auth_header_observed'] = any((ev.get('detail') or {}).get('auth') for ev in evs)
 
     def finalize_scores(self):
         """Recompute every record from its evidence (call before filtering/reporting)."""
@@ -359,11 +381,15 @@ class EndpointStoreMixin:
             for m in methods:
                 e = {k: v for k, v in entry.items() if k != 'evidence'}
                 e['method'] = m
-                evs = [ev for ev in entry.get('evidence', [])
-                       if ev['method'] == m or not ev['method_explicit']]
+                evs = [ev for ev in entry.get('evidence', []) if ev['method'] == m]
+                if not evs:
+                    continue
+                if not config.INCLUDE_INFERRED and all(ev['kind'] == 'inferred' for ev in evs):
+                    continue
+                e['evidence'] = evs
+                self._refresh_entry(e)
                 e['parameters'] = self._parameters_for(evs, entry.get('parameters'))
-                e['evidence'] = [{k: ev.get(k) for k in ('type', 'kind', 'source', 'method', 'phase', 'extractor', 'detail')}
-                                 for ev in sorted(evs, key=lambda ev: (ev['kind'], ev['type'] or '', ev['source']))][:20]
+                e['evidence'] = [dict(ev) for ev in sorted(evs, key=lambda ev: json.dumps(ev, sort_keys=True))]
                 out.append(e)
         return out
 
@@ -525,18 +551,59 @@ class EndpointStoreMixin:
     _METHOD_CALL_RE = re.compile(r'\.(get|post|put|patch|delete|head|options)\s*(?:<[^>]{0,80}>)?\s*\(\s*$', re.I)
 
     def detect_method(self, code, pos):
-        """HTTP method of the call at `pos`, from the call itself only:
-        a `method: "X"` option before the end of the statement, or a
-        `.post(` / `.delete(` ... immediately before the URL. Otherwise GET
-        (which is also what fetch()/XHR default to)."""
-        ahead = code[pos:pos + 300].split(';', 1)[0]
-        m = self._METHOD_OPT_RE.search(ahead)
+        """HTTP method of the call at `pos` (the callee name or the URL literal), from
+        the call itself only: a `method: "X"` option inside its parentheses, or a
+        `.post(` / `.delete(` ... immediately before the URL. '' (unknown) when the
+        call passes options that do not show the method: fetch(url, options),
+        {method: verb}, {...init}. Otherwise GET, the default of fetch() and XHR."""
+        if code[max(0, pos - 1):pos] == '=':       # href="/x", path="/x": an attribute or assignment, no call
+            return 'GET'
+        call, options = self._call_text(code, pos)
+        m = self._METHOD_OPT_RE.search(call)
         if m:
             return m.group(1).upper()
         m = self._METHOD_CALL_RE.search(code[max(0, pos - 60):pos + 1].rstrip('"\'`'))
         if m:
             return m.group(1).upper()
+        if options and (not options.startswith('{') or re.search(r'\bmethod\b|\.\.\.', options)):
+            return ''
         return "GET"
+
+    @staticmethod
+    def _call_text(code, pos, limit=2000):
+        """(text of the call that `pos` is in or starts, its arguments after the first), up to `limit`
+        characters. Anything deeper than an options object is left out: neither the next statement nor a
+        request made inside a callback may lend this call its method."""
+        depth = 1 if code[pos:pos + 1] in ('"', "'", '`') else 0     # at the URL: already inside the call
+        quote, comma, end = None, None, min(len(code), pos + limit)
+        i, kept = pos, []
+        while i < end:
+            c = code[i]
+            start, inside = i, depth <= 2
+            if quote:
+                if c == '\\':
+                    i += 1
+                elif c == quote:
+                    quote = None
+            elif c in '"\'`':
+                quote = c
+            elif c in '([{':
+                depth += 1
+            elif c in ')]}':
+                depth -= 1
+                if depth <= 0:
+                    end = i
+                    break
+            elif c == ',' and depth == 1 and comma is None:
+                comma = i
+            elif c == ';' and depth <= 1:
+                end = i
+                break
+            i += 1
+            if inside:
+                kept.append((start, code[start:i]))
+        return (''.join(t for _, t in kept),
+                ''.join(t for at, t in kept if comma is not None and at > comma).strip())
 
     def extract_params(self, code, pos):
         """

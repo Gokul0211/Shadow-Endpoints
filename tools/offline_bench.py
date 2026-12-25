@@ -107,6 +107,7 @@ def run_static(app, disabled=(), only=None, no_probe=False, sourcemaps=False, va
     """Scanner phase 2 on one app. Returns the report entries (one per URL+method)."""
     from shadow_scanner import config
     from shadow_scanner.static.analyzer import EnhancedStaticAnalyzer
+    from shadow_scanner.reporting.report import final_rows
     d, SERVED, served_files, files = _load_bench()
     saved = (config.DISABLED_EXTRACTORS, config.ONLY_EXTRACTORS, config.PROBING_ENABLED)
     config.DISABLED_EXTRACTORS, config.ONLY_EXTRACTORS = set(disabled), (set(only) if only else None)
@@ -114,15 +115,17 @@ def run_static(app, disabled=(), only=None, no_probe=False, sourcemaps=False, va
     try:
         origin = next(iter(SERVED[app]))
         js = sorted(u for u, p in served_files(app) if p.endswith(('.js', '.mjs')))
-        sess = FakeSession(files)
+        sess = FakeSession({u.split('#')[0].split('?')[0]: p for u, p in served_files(app)})
         an = EnhancedStaticAnalyzer(sess, origin.rstrip('/'), workers=4)
         with contextlib.redirect_stdout(io.StringIO()):
             an.scan(js, [])
             if sourcemaps:
+                an.current_phase = '1.5'
                 _feed_sourcemaps(an, app, served_files)
             if value_flow:
+                an.current_phase = '2.5'
                 an.run_extractor('value_flow', an.run_value_flow)
-            rows = an.materialize()
+            rows = final_rows(an)
         return rows, an
     finally:
         config.DISABLED_EXTRACTORS, config.ONLY_EXTRACTORS, config.PROBING_ENABLED = saved
@@ -168,6 +171,7 @@ def main():
         print(f'{app:16s} {r["rows"]:5d} {r["precision"]:6.3f} {r["recall"]:6.3f} '
               f'{r["method_precision"]:6.3f} {r["method_recall"]:6.3f}')
     if a.json:
+        os.makedirs(os.path.dirname(os.path.abspath(a.json)), exist_ok=True)
         with open(a.json, 'w', encoding='utf-8') as f:
             json.dump(out, f, indent=1, sort_keys=True)
 

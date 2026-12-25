@@ -11,6 +11,7 @@ from shadow_scanner.dynamic.indexeddb import IndexedDBExtractor
 from shadow_scanner.dynamic.webpack_runtime import WebpackModuleGraphReconstructor
 from shadow_scanner.protocols.websockets import WebSocketDiscovery
 from shadow_scanner.core import diagnostics
+from shadow_scanner.core.scope import origin
 # ==============================================================================
 # DYNAMIC INTERCEPTOR - ENHANCED WITH FEEDBACK LOOP
 # ==============================================================================
@@ -35,6 +36,9 @@ class DynamicInterceptor:
         self.auth_headers = auth_headers or {}  # Extra headers from AuthEngine (Bearer, CSRF, etc.)
         self.endpoints = []
         self.seen_requests = set()
+        self.response_statuses = {}
+        self.navigation_attempts = 0
+        self.visited_routes = set()
         self.analyzed_js_files = set()  # Track JS files we've already analyzed
         self.discovered_routes = set()
         self.max_routes = max_routes
@@ -89,14 +93,19 @@ class DynamicInterceptor:
         print(f"\n  [+] Total dynamic endpoints: {len(self.endpoints)}")
         print(f"  [+] Total JS files analyzed: {len(self.analyzed_js_files)}")
 
-        # Every observed request becomes RUNTIME evidence in the shared store,
-        # so it is merged and scored with the static findings (one store).
+        # Keep client attempts separate from browser events. Statuses are a
+        # summary for the method and URL, never proof of deployment.
         for e in self.endpoints:
             try:
+                extra = None
+                if e.get('type') in ('DYNAMIC_XHR_INTERCEPT', 'DYNAMIC_API_CALL'):
+                    statuses = self.response_statuses.get((e.get('method'), e['endpoint']), set())
+                    extra = {'detail': {'response_statuses': sorted(statuses)}}
                 self.analyzer.add_endpoint(
-                    e['endpoint'], e.get('method', 'GET'), e.get('parameters', []),
-                    e.get('type', 'DYNAMIC_XHR_INTERCEPT'), e.get('source', 'Browser'),
-                    e.get('classification', 'VERIFIED_API'), e.get('confidence_score', 95))
+                    e['endpoint'], e.get('method'), e.get('parameters', []),
+                    e.get('type', 'RUNTIME_UNKNOWN'), e.get('source', 'Browser'),
+                    e.get('classification', 'BACKEND_API'), e.get('confidence_score', 95),
+                    evidence_extra=extra)
             except Exception as exc:
                 logger.debug(f"[PHASE 3] could not record {e.get('endpoint')}: {exc}")
 
@@ -221,7 +230,8 @@ class DynamicInterceptor:
             # page loads); _route_guard adds them to first-party requests only, aborts out-of-scope hosts
             # with --scope-strict and counts browser requests against the request budget.
             context = browser.new_context(
-                ignore_https_errors=True,
+                ignore_https_errors=False,
+                service_workers='block',
                 viewport={'width': 1920, 'height': 1080},
             )
             self._auth_extra = extra_headers
@@ -230,7 +240,8 @@ class DynamicInterceptor:
             # Set cookies
             if self.cookies:
                 context.add_cookies([
-                    {"name": k, "value": v, "domain": self.domain, "path": "/"}
+                    {"name": k, "value": v, "url": self.base_url + "/",
+                     "secure": self.base_url.startswith('https://')}
                     for k, v in self.cookies.items()
                 ])
 
@@ -270,10 +281,8 @@ class DynamicInterceptor:
                         _tok = self.auth_headers['Authorization'].replace('Bearer ', '').strip()
                         _storage_script = """
                         (() => {
-                            const site = '%s';
-                            const host = location.hostname;
-                            if (host !== site && !host.endsWith('.' + site)) return;   // first-party pages only
-                            const token = '%s';
+                            if (location.origin !== new URL(%s).origin) return;
+                            const token = %s;
                             const keys = ['token', 'authToken', 'accessToken', 'auth_token',
                                           'jwt', 'bearerToken', 'api_token', 'id_token',
                                           'access_token', 'userToken', 'jwtToken'];
@@ -286,7 +295,7 @@ class DynamicInterceptor:
                             window.__AUTH_TOKEN__   = token;
                             window.__BEARER_TOKEN__ = 'Bearer ' + token;
                         })();
-                        """ % (self.domain.split(':')[0].replace("'", ''), _tok.replace("'", "\\'"))
+                        """ % (json.dumps(self.base_url), json.dumps(_tok))
                         try:
                             page.add_init_script(_storage_script)
                         except Exception as _exc:
@@ -299,11 +308,13 @@ class DynamicInterceptor:
                     # ── navigate ──────────────────────────────────────────────
                     nav_ok = False
                     try:
+                        self.navigation_attempts += 1
                         response = page.goto(route, wait_until="domcontentloaded", timeout=12000)
                         # FIX PHASE3-FETCH: was 1500 — increase to 3500 to let React useEffect
                         # and async fetch calls fully complete before capturing API calls.
                         page.wait_for_timeout(3500)
                         nav_ok = True
+                        self.visited_routes.add(route)
                     except Exception:
                         try: page.stop()
                         except Exception as _exc:
@@ -337,7 +348,8 @@ class DynamicInterceptor:
 
                     # ── active crawl (click buttons etc.) ────────────────────
                     try:
-                        self._active_crawl_interactions(page)
+                        if getattr(self.analyzer, 'allow_interactions', False):
+                            self._active_crawl_interactions(page)
                     except Exception as _exc:
                         diagnostics.swallowed(__name__, _exc)
 
@@ -411,13 +423,15 @@ class DynamicInterceptor:
                 return
             headers = dict(request.headers)
             extra = getattr(self, '_auth_extra', None) or {}
-            if extra and (scope is None or scope.credentials_ok(url)):
+            if scope is not None and not scope.credentials_ok(url):
+                headers = scope.safe_headers(headers)
+            elif extra and scope is not None:
                 headers.update(extra)
             route.continue_(headers=headers)
         except Exception as _exc:
             diagnostics.swallowed(__name__, _exc)
             try:
-                route.continue_()
+                route.abort()
             except Exception as _exc2:
                 diagnostics.swallowed(__name__, _exc2)
 
@@ -677,15 +691,13 @@ class DynamicInterceptor:
             content_type = response.headers.get("content-type", "").lower()
 
             # ── Live response header intel (T1.1) ────────────────────────────
-            # Custom headers the server SENDS BACK often echo trust inputs it
-            # honored (X-Internal-IP, X-User-Role) or leak infra (X-Backend,
-            # X-Powered-By-Internal). Feed as server_read so trust headers escalate.
+            # A response header does not prove the server trusts an input.
             try:
                 _hx = getattr(self.analyzer, '_header_extractor', None)
-                if _hx is not None and self.domain in url:
+                if _hx is not None and origin(url) == origin(self.base_url):
                     _rhdrs = response.all_headers()
                     _hx.extract_live_headers(_rhdrs, f'live-response:{url.split("?")[0]}',
-                                             'server_read')
+                                             'server_response')
             except Exception as _exc:
                 logger.debug(f"[Suppressed] {_exc}")
 
@@ -710,14 +722,12 @@ class DynamicInterceptor:
                     endpoint = url.split('?')[0]
 
                     # The method of the request this response answers (not assumed)
-                    try:
-                        method = (response.request.method or 'GET').upper()
-                    except Exception:
-                        method = "GET"
+                    method = (response.request.method or '').upper()
+                    if not method or response.request.resource_type not in ('xhr', 'fetch'):
+                        return
+                    self.response_statuses.setdefault((method, endpoint), set()).add(response.status)
                     # Already recorded from the request event -> nothing new
                     if f"{method}:{endpoint}" in self.seen_requests:
-                        return
-                    if response.request.resource_type not in ('xhr', 'fetch'):
                         return
 
                     # Extract parameters from query string
@@ -777,7 +787,7 @@ class DynamicInterceptor:
         # flooding on static assets.
         try:
             _hx = getattr(self.analyzer, '_header_extractor', None)
-            if _hx is not None and self.domain in url and \
+            if _hx is not None and origin(url) == origin(self.base_url) and \
                     request.resource_type in ("xhr", "fetch", "websocket", "document"):
                 _hdrs = request.all_headers()
                 _hx.extract_live_headers(_hdrs, f'live-request:{url.split("?")[0]}',
@@ -840,7 +850,7 @@ class DynamicInterceptor:
             ]))
         except Exception:
             label = ''
-        if self.CLICK_DENYLIST.search(label):
+        if not label.strip() or self.CLICK_DENYLIST.search(label):
             self.skipped_clicks.append(label.strip()[:80])
             return False
         elem.click(timeout=timeout)
